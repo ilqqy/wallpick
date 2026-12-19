@@ -28,20 +28,38 @@ PanelWindow {
     readonly property string fetchSourceKey: sourceForCommand(fetchMode) || "anime"
     readonly property string fetchSourceName: commandLabel(fetchMode) || "Anime"
     // The gallery shows search results instead of a folder until a source
-    // card or "Back" is chosen.
+    // tab or "Back" is chosen.
     property bool showingResults: false
     property string sourceBeforeResults: "recent"
     property string searchedText: ""
     property bool focusResults: false
     readonly property string resultsSourceName: sourceLabel(service.resultsSource)
     readonly property string resultsSubject: service.resultsWords && service.resultsWords.length
-        ? "“" + service.resultsWords.join(" ") + "”" : "top wallpapers"
-    readonly property string resultsCaption: !showingResults || gallery.count === 0 ? ""
-        : resultsSubject + " · " + resultsSourceName + " · " + gallery.count + (service.resultsMore ? "+" : "")
-          + (gallery.count === 1 ? " result" : " results")
-          + (service.searching ? " · loading more…" : service.searchError ? " · could not load more" : "")
+        ? "“" + service.resultsWords.join(" ") + "”" : "Top"
+    readonly property string resultsCaption: !showingResults ? ""
+        : resultsSubject + " · " + gallery.count + (service.resultsMore ? "+" : "")
+          + (service.searching ? " · loading…" : service.searchError ? " · error" : "")
     readonly property var galleryItems: showingResults ? resultItems(service.results, service.resultsSource)
                                                        : sourceItems(sourceKey)
+    readonly property string selectedTitle: {
+        if (!selectedItem || !selectedItem.name) return ""
+        return selectedItem.remote ? selectedItem.name : selectedItem.name.replace(/\.[^.]+$/, "")
+    }
+    readonly property string selectedMeta: {
+        if (!selectedItem) return ""
+        const parts = []
+        if (selectedItem.width > 0 && selectedItem.height > 0)
+            parts.push(selectedItem.width + "×" + selectedItem.height)
+        else if (heroImage.status === Image.Ready && heroImage.sourceSize.width > 0 && !selectedRemote)
+            parts.push(sourceLabel(selectedItem.source || sourceKey))
+        if (selectedItem.source) {
+            const label = sourceLabel(selectedItem.source)
+            if (label && parts.indexOf(label) < 0) parts.push(label)
+        }
+        if (gallery.count > 0)
+            parts.push((gallery.activeIndex + 1) + " / " + gallery.count + (showingResults && service.resultsMore ? "+" : ""))
+        return parts.join("  ·  ")
+    }
     readonly property string busyOperation: service && service.busy ? String(service.operation || "") : ""
     readonly property string busyLabel: busyOperation === "" ? ""
         : busyOperation === "Apply" ? "Applying wallpaper…"
@@ -50,29 +68,27 @@ PanelWindow {
         : busyOperation === "ApplyResult" ? "Downloading and applying…"
         : busyOperation === "Favorite" ? "Saving to favorites…"
         : busyOperation === "FavoriteResult" ? "Downloading to favorites…"
-        : commandLabel(busyOperation) ? "Fetching a random " + commandLabel(busyOperation) + " wallpaper…"
+        : commandLabel(busyOperation) ? "Fetching random " + commandLabel(busyOperation) + "…"
         : "Working…"
     readonly property string heroPlaceholder: previewError ? previewError
         : !gallery.selectedItem ? (showingResults
             ? (service.searching ? "Searching " + resultsSourceName + "…"
-               : service.searchError || "No " + resultsSourceName + " results for " + resultsSubject + ". Try other tags.")
-            : service.scanning ? "Loading your wallpapers…" : "Choose a collection or search for a wallpaper")
+               : service.searchError || "No " + resultsSourceName + " results for " + resultsSubject)
+            : service.scanning ? "Loading wallpapers…" : "No wallpapers in this collection")
         : heroImage.status === Image.Loading && !displayedUrl && !(selectedRemote && heroThumb.status === Image.Ready) ? "Loading preview…"
         : ""
-    // Logical screen size; the popup shrinks on short or scaled outputs so the
-    // action row never ends up off-screen.
+    // Logical screen size; the popup shrinks cleanly on shorter screens.
     readonly property int screenWidth: screen ? screen.width : 1920
     readonly property int screenHeight: screen ? screen.height : 1080
-    // Popup and content margins (40) plus header, sources, actions and gaps (322).
-    readonly property int chromeHeight: 362
-    // Tall enough for a full-width 16:9 preview above a full-height gallery.
-    readonly property int preferredHeight: Math.ceil(chromeHeight + (implicitWidth - 48) * 9 / 16 + 8 + 220)
+    // Compact Apple sheet: margins (32) + top bar (34) + filmstrip (94) + toolbar (82) + gaps (44).
+    readonly property int chromeHeight: 286
+    readonly property int preferredHeight: Math.ceil(chromeHeight + (implicitWidth - 32) * 9 / 16)
     property bool opened: false
     signal requestClose()
 
     visible: opened
-    implicitWidth: Math.min(910, screenWidth - margins.right - 18)
-    implicitHeight: Math.min(preferredHeight, screenHeight - margins.top - 12)
+    implicitWidth: Math.min(760, screenWidth - margins.right - 18)
+    implicitHeight: Math.min(preferredHeight, screenHeight - margins.top - 16)
     color: "transparent"
     anchors.top: true
     anchors.right: true
@@ -118,7 +134,6 @@ PanelWindow {
         focusResults = false
         service.clearSearch()
     }
-    // viaKeyboard decides whether the gallery shows its focus ring after the switch.
     function chooseSource(key, viaKeyboard) {
         if (!AppConfig.sourceInfo.some(info => info.key === key))
             return
@@ -134,8 +149,6 @@ PanelWindow {
     function words() {
         return query.text.trim() ? query.text.trim().split(/\s+/) : []
     }
-    // Lists matching wallpapers in the gallery; nothing is applied until the
-    // user picks one and presses Apply.
     function search() {
         const key = fetchSourceKey
         if (!showingResults) sourceBeforeResults = sourceKey
@@ -157,7 +170,6 @@ PanelWindow {
         if (showingResults && service.resultsMore && !service.searching && gallery.count - gallery.activeIndex <= 5)
             service.searchMore()
     }
-    // Random stays a separate, explicit action: it downloads and applies at once.
     function fetch(command) {
         if (!service.busy) {
             fetchMode = command
@@ -176,7 +188,6 @@ PanelWindow {
         Qt.callLater(() => {
             const count = gallery.items.length
             if (!count) return
-            // Prefer a different image when the collection has a choice.
             let next = Math.floor(Math.random() * Math.max(1, count - 1))
             if (count > 1 && next >= gallery.activeIndex) next++
             gallery.goTo(next)
@@ -221,7 +232,6 @@ PanelWindow {
             if (!success) return
             const key = window.sourceForCommand(operation)
             if (key) {
-                // Reveal the random wallpaper in its folder, out of any search.
                 window.leaveResults()
                 window.sourceKey = key
                 gallery.lastPath = ""
@@ -235,14 +245,11 @@ PanelWindow {
         function onSearchFinished(success) {
             if (!success || !window.focusResults) return
             window.focusResults = false
-            // Enter → arrows → Enter: move on to the results unless the user
-            // has already started typing a different search.
             if (gallery.count && (!query.activeFocus || query.text.trim() === window.searchedText)) {
                 gallery.pointerFocus = !query.activeFocus
                 gallery.forceActiveFocus()
             }
         }
-        // Success feedback is transient; errors stay until the next action.
         function onMessageChanged() {
             if (window.service.message) messageTimer.restart()
         }
@@ -256,12 +263,10 @@ PanelWindow {
 
     onOpenedChanged: {
         if (opened) {
-            service.refresh()
+            if (service) service.refresh()
             Qt.callLater(() => keyScope.forceActiveFocus())
         }
     }
-    // Remote previews are megabytes, so they wait until browsing pauses; the
-    // cached card thumbnail stands in meanwhile.
     onSelectedUrlChanged: {
         if (selectedRemote) {
             remotePreviewDelay.restart()
@@ -270,9 +275,6 @@ PanelWindow {
             Qt.callLater(() => transitionTo(selectedUrl))
         }
     }
-
-    // Two fetched results in a row both start with an empty URL, so the
-    // selection itself has to restart the wait.
     onSelectedItemChanged: {
         if (selectedNeedsFetch) {
             previewError = ""
@@ -284,8 +286,6 @@ PanelWindow {
         id: remotePreviewDelay
         interval: 160
         onTriggered: {
-            // The previous image must not linger under a result whose preview
-            // is still on its way; transitionTo("") leaves the blurred thumbnail.
             window.transitionTo(window.selectedUrl)
             if (window.selectedNeedsFetch && !window.selectedUrl)
                 window.service.fetchPreview(window.selectedItem)
@@ -303,19 +303,20 @@ PanelWindow {
         onCleared: window.requestClose()
     }
 
+    // Smoked Liquid Glass window sheet.
     Rectangle {
         id: glassShell
         anchors.fill: parent
-        radius: 21
+        radius: Theme.radius
         color: Theme.background
         border.color: Theme.edge
         border.width: 1
     }
 
     Rectangle {
-        anchors { left: glassShell.left; right: glassShell.right; top: glassShell.top; margins: 2 }
-        height: 130
-        radius: 20
+        anchors { left: glassShell.left; right: glassShell.right; top: glassShell.top; margins: 1 }
+        height: 96
+        radius: Theme.radius - 1
         gradient: Gradient {
             GradientStop { position: 0; color: Theme.glow }
             GradientStop { position: 1; color: Theme.alpha(Theme.glow, 0) }
@@ -323,7 +324,7 @@ PanelWindow {
     }
 
     Rectangle {
-        x: 28; y: 1; width: window.width - 56; height: 1
+        x: 24; y: 1; width: Math.max(0, window.width - 48); height: 1
         color: Theme.sheen
     }
 
@@ -340,56 +341,67 @@ PanelWindow {
             if (query.activeFocus) return
             if (event.key === Qt.Key_F) { window.favorite(); event.accepted = true }
             else if (event.key === Qt.Key_R) { window.randomFromSource(window.sourceKey, true); event.accepted = true }
+            else if (event.key === Qt.Key_Slash) { query.forceActiveFocus(); event.accepted = true }
         }
 
         Item {
             id: content
-            // Header, sources and actions keep their size; the preview and the
-            // gallery share whatever height the screen leaves. The gallery
-            // gives way first so the preview can stay 16:9 at full width.
-            readonly property real mediaHeight: height - header.height - sources.height - bottom.height - 43
-            readonly property real heroFullHeight: (width - 8) * 9 / 16 + 8
             anchors.fill: parent
-            anchors.margins: 20
+            anchors.margins: 16
 
+            // Compact macOS top bar: segmented source switcher + subtle close button.
             Item {
-                id: header
+                id: topBar
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
-                height: 63
-                InkBleedTitle { id: title; x: 20; y: -2; text: "Wallpick"; opened: window.opened }
+                height: 34
+
+                SegmentedControl {
+                    id: sourceTabs
+                    anchors.left: parent.left
+                    anchors.right: closeButton.left
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 32
+                    model: AppConfig.sourceInfo
+                    currentKey: window.sourceKey
+                    onActivated: (key, viaKeyboard) => window.chooseSource(key, viaKeyboard)
+                }
+
                 QuietButton {
                     id: closeButton
                     anchors.right: parent.right
-                    y: Math.round(title.y + title.capCenterY - height / 2)
-                    width: 30; height: 30; radius: 15
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 32; height: 32; radius: 16
+                    fontSize: 15
                     text: "×"
                     Accessible.name: "Close"
                     onClicked: window.requestClose()
                 }
             }
 
-            Rectangle {
+            // Frameless 16:9 media stage with floating glass overlays.
+            Item {
                 id: hero
-                anchors.top: header.bottom
-                anchors.topMargin: 10
+                anchors.top: topBar.bottom
+                anchors.topMargin: 12
+                anchors.bottom: gallery.top
+                anchors.bottomMargin: 10
                 anchors.horizontalCenter: parent.horizontalCenter
-                anchors.bottom: sources.top
-                anchors.bottomMargin: 13
-                // The image area is 16:9, like the desktop it previews; on very
-                // short screens it narrows rather than distorting the crop.
-                width: Math.min(parent.width, Math.round((height - 8) * 16 / 9 + 8))
-                radius: 16
-                color: Theme.well
-                border.color: Theme.edge
+                width: Math.min(parent.width, Math.round(height * 16 / 9))
                 Accessible.role: Accessible.Graphic
                 Accessible.name: gallery.selectedItem && !window.previewError ? "Preview of " + gallery.selectedItem.name : window.heroPlaceholder
 
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 14
+                    color: Theme.well
+                }
+
                 RoundedClip {
                     anchors.fill: parent
-                    anchors.margins: 4
-                    radius: hero.radius - 4
+                    radius: 14
 
                     Image {
                         id: heroImage
@@ -421,11 +433,8 @@ PanelWindow {
                         fillMode: Image.PreserveAspectCrop
                         opacity: 0
                         visible: opacity > 0 && status === Image.Ready
-                        NumberAnimation on opacity { id: fadeOld; from: 1; to: 0; duration: 260; easing.type: Easing.OutCubic; running: false }
+                        NumberAnimation on opacity { id: fadeOld; from: 1; to: 0; duration: 220; easing.type: Easing.OutCubic; running: false }
                     }
-                    // A search result's card thumbnail, softened, holds the
-                    // frame until the full preview arrives. It is the same
-                    // request as the gallery card, so it comes from the cache.
                     Image {
                         id: heroThumb
                         anchors.fill: parent
@@ -443,26 +452,177 @@ PanelWindow {
                             blurMax: 32
                             blur: 0.5
                         }
-                        Behavior on opacity { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : 260; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : 220; easing.type: Easing.OutCubic } }
                     }
+
+                    // Bottom gradient scrim for legible metadata over any wallpaper.
                     Rectangle {
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
-                        height: 54
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 76
+                        visible: !!gallery.selectedItem && !window.heroPlaceholder
                         gradient: Gradient {
                             GradientStop { position: 0; color: Theme.alpha(Theme.shade, 0) }
+                            GradientStop { position: 0.45; color: Theme.alpha(Theme.shade, 0.35) }
                             GradientStop { position: 1; color: Theme.shade }
                         }
                     }
+
+                    // Top floating search-results pill (Back + result summary).
+                    Row {
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.margins: 12
+                        spacing: 8
+                        visible: window.showingResults
+
+                        Rectangle {
+                            id: backPill
+                            width: backLabel.implicitWidth + 20
+                            height: 28
+                            radius: 14
+                            color: backArea.containsMouse ? Theme.pillHover : Theme.pill
+                            border.color: Theme.edge
+                            border.width: 1
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "Back to " + window.sourceLabel(window.sourceBeforeResults)
+                            Accessible.onPressAction: window.closeResults(true)
+
+                            Text {
+                                id: backLabel
+                                anchors.centerIn: parent
+                                text: "‹  " + window.sourceLabel(window.sourceBeforeResults)
+                                color: Theme.foreground
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                                renderType: Text.NativeRendering
+                            }
+                            MouseArea {
+                                id: backArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: window.closeResults(false)
+                            }
+                        }
+
+                        Rectangle {
+                            height: 28
+                            width: Math.min(captionLabel.implicitWidth + 22, hero.width - backPill.width - 40)
+                            radius: 14
+                            color: Theme.pill
+                            border.color: Theme.border
+                            border.width: 1
+                            visible: window.resultsCaption !== ""
+
+                            Text {
+                                id: captionLabel
+                                anchors.centerIn: parent
+                                width: Math.min(implicitWidth, parent.width - 20)
+                                elide: Text.ElideRight
+                                text: window.resultsCaption
+                                color: Theme.foreground
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                                renderType: Text.NativeRendering
+                            }
+                        }
+                    }
+
+                    // Bottom-left metadata overlay: clean title + resolution/source/index.
+                    Column {
+                        anchors.left: parent.left
+                        anchors.right: currentBadge.visible ? currentBadge.left : parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 14
+                        anchors.bottomMargin: 11
+                        spacing: 2
+                        visible: !!gallery.selectedItem && !window.heroPlaceholder
+
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideRight
+                            text: window.selectedTitle
+                            color: Qt.rgba(1, 1, 1, 0.96)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                            renderType: Text.NativeRendering
+                        }
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideRight
+                            visible: text !== ""
+                            text: window.selectedMeta
+                            color: Qt.rgba(1, 1, 1, 0.72)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 11
+                            font.weight: Font.Normal
+                            renderType: Text.NativeRendering
+                        }
+                    }
+
+                    // Bottom-right "Current" pill only when viewing the active desktop wallpaper.
+                    Rectangle {
+                        id: currentBadge
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.rightMargin: 14
+                        anchors.bottomMargin: 13
+                        height: 24
+                        width: badgeRow.implicitWidth + 16
+                        radius: 12
+                        color: Theme.pill
+                        border.color: Theme.edge
+                        border.width: 1
+                        visible: !!gallery.selectedItem && !!gallery.selectedItem.applied && !window.heroPlaceholder
+
+                        Row {
+                            id: badgeRow
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 6; height: 6; radius: 3
+                                color: Theme.success
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: service.currentUncertain ? "Last known" : "Current"
+                                color: Qt.rgba(1, 1, 1, 0.94)
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                                renderType: Text.NativeRendering
+                            }
+                        }
+                    }
+
+                    // Hairline remote-preview loading bar.
                     Rectangle {
                         anchors.left: parent.left
                         anchors.bottom: parent.bottom
                         height: 2
                         width: parent.width * heroImage.progress
-                        color: Theme.accent
-                        opacity: window.selectedRemote && heroImage.status === Image.Loading ? 0.8 : 0
+                        color: Theme.primaryAccent
+                        opacity: window.selectedRemote && heroImage.status === Image.Loading ? 0.9 : 0
                         Behavior on opacity { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.normal; easing.type: Easing.OutCubic } }
                     }
                 }
+
+                // Subtle Apple glass hairline border over the media edge.
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 14
+                    color: "transparent"
+                    border.color: Theme.edge
+                    border.width: 1
+                }
+
                 Text {
                     anchors.centerIn: parent
                     width: parent.width - 48
@@ -471,78 +631,14 @@ PanelWindow {
                     visible: text !== ""
                     text: window.heroPlaceholder
                     color: Theme.muted
-                    font.pixelSize: 15
-                }
-                Rectangle {
-                    anchors.right: parent.right
-                    anchors.rightMargin: 16
-                    anchors.top: parent.top
-                    anchors.topMargin: 15
-                    width: 124; height: 70; radius: 8
-                    color: Theme.field
-                    border.color: Theme.edge
-                    // Without an image there is nothing meaningful to badge.
-                    visible: !!service.catalog.current && currentThumb.status !== Image.Error
-                    Accessible.role: Accessible.Graphic
-                    Accessible.name: service.currentUncertain ? "Last known desktop wallpaper" : "Current desktop wallpaper"
-
-                    RoundedClip {
-                        anchors.fill: parent
-                        anchors.margins: 2
-                        radius: 6
-
-                        Image {
-                            id: currentThumb
-                            anchors.fill: parent
-                            source: service.catalog.current ? service.catalog.current.url : ""
-                            sourceSize.width: 240
-                            sourceSize.height: 140
-                            asynchronous: true
-                            fillMode: Image.PreserveAspectCrop
-                        }
-                        Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 20; color: Theme.scrim }
-                        Text {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.bottom: parent.bottom
-                            anchors.bottomMargin: 3
-                            text: service.currentUncertain ? "LAST KNOWN" : "CURRENT"
-                            color: Theme.foreground
-                            font.pixelSize: 10
-                            font.weight: Font.DemiBold
-                            font.letterSpacing: 0.4
-                        }
-                    }
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 14
+                    font.weight: Font.Medium
+                    renderType: Text.NativeRendering
                 }
             }
 
-            Row {
-                id: sources
-                anchors.bottom: gallery.top
-                anchors.bottomMargin: 12
-                anchors.left: parent.left
-                width: parent.width
-                height: 111
-                spacing: 9
-                // Source tooltips open downwards over the gallery's top edge.
-                z: 2
-                Repeater {
-                    model: AppConfig.sourceInfo
-                    delegate: FolderSourceCard {
-                        width: (sources.width - (AppConfig.sourceInfo.length - 1) * sources.spacing) / AppConfig.sourceInfo.length
-                        height: 105
-                        title: modelData.label
-                        hint: modelData.hint
-                        count: window.sourceCount(modelData.key)
-                        previews: window.sourceItems(modelData.key)
-                        selected: window.sourceKey === modelData.key
-                        remote: !!modelData.command
-                        randomEnabled: !service.busy && (!!modelData.command || window.sourceCount(modelData.key) > 0)
-                        onClicked: window.chooseSource(modelData.key, keyboardActivation)
-                        onRandomClicked: window.randomFromSource(modelData.key, keyboardActivation)
-                    }
-                }
-            }
-
+            // Borderless 16:9 filmstrip gallery.
             DriftWallpaperSlider {
                 id: gallery
                 active: window.opened
@@ -550,79 +646,79 @@ PanelWindow {
                 loadingText: window.showingResults ? "Searching " + window.resultsSourceName + "…" : "Loading wallpapers…"
                 emptyText: window.showingResults ? (service.searchError || "No results") : "No wallpapers in this collection"
                 anchors.bottom: bottom.top
-                anchors.bottomMargin: 8
+                anchors.bottomMargin: 12
                 anchors.left: parent.left
                 anchors.right: parent.right
-                height: Math.round(Math.max(170, Math.min(220, content.mediaHeight - content.heroFullHeight)))
+                height: 94
                 items: window.galleryItems
             }
 
-            // Shares the gallery's bottom row with its centred arrow chips.
-            Item {
-                id: resultsBar
-                anchors.left: gallery.left
-                anchors.right: gallery.right
-                anchors.bottom: gallery.bottom
-                height: 28
-                visible: window.showingResults
-
-                Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 6
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width / 2 - 66
-                    elide: Text.ElideRight
-                    text: window.resultsCaption
-                    color: Theme.muted
-                    font.pixelSize: 12
-                }
-                QuietButton {
-                    id: backButton
-                    anchors.right: parent.right
-                    width: Math.min(implicitWidth, parent.width / 2 - 66)
-                    height: 28
-                    radius: 7
-                    text: "Back to " + window.sourceLabel(window.sourceBeforeResults)
-                    Accessible.description: "Leave the search results"
-                    onClicked: window.closeResults(!pointerFocus)
-                }
-            }
-
+            // Unified compact toolbar: Spotlight search row + actions row.
             Item {
                 id: bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                height: 105
+                height: 82
 
                 Rectangle {
                     id: searchBox
                     anchors.left: parent.left
                     anchors.right: randomButton.left
-                    anchors.rightMargin: 9
+                    anchors.rightMargin: 8
                     anchors.top: parent.top
-                    height: 43
-                    radius: 11
-                    color: Theme.field
+                    height: 36
+                    radius: 10
+                    color: query.activeFocus ? Theme.fieldFocus : Theme.field
                     border.color: query.activeFocus ? Theme.focusEdge : Theme.border
                     border.width: 1
-                    Rectangle {
-                        x: 14; y: 1; width: parent.width - 28; height: 1
-                        color: Theme.sheen
-                    }
-                    // The whole field, padding included, focuses the input.
+                    Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast } }
+                    Behavior on border.color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast } }
+
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.IBeamCursor
                         onPressed: query.forceActiveFocus()
                     }
+
+                    // Minimal macOS-style magnifying glass glyph.
+                    Item {
+                        id: searchIcon
+                        anchors.left: parent.left
+                        anchors.leftMargin: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 14; height: 14
+                        opacity: query.activeFocus ? 0.9 : 0.55
+
+                        Rectangle {
+                            x: 1; y: 1; width: 9; height: 9; radius: 4.5
+                            color: "transparent"
+                            border.color: Theme.foreground
+                            border.width: 1.5
+                        }
+                        Rectangle {
+                            x: 9.5; y: 8.5; width: 4.5; height: 1.5; radius: 0.75
+                            color: Theme.foreground
+                            rotation: 45
+                            transformOrigin: Item.Left
+                        }
+                    }
+
                     TextInput {
                         id: query
-                        anchors { left: parent.left; right: searchButton.left; top: parent.top; bottom: parent.bottom; leftMargin: 15; rightMargin: 12 }
+                        anchors {
+                            left: searchIcon.right
+                            right: clearButton.visible ? clearButton.left : searchButton.left
+                            top: parent.top
+                            bottom: parent.bottom
+                            leftMargin: 9
+                            rightMargin: 8
+                        }
                         verticalAlignment: TextInput.AlignVCenter
                         color: Theme.foreground
-                        selectionColor: Theme.accent
-                        selectedTextColor: Theme.selectionText
+                        selectionColor: Theme.primaryAccent
+                        selectedTextColor: Theme.primaryGlassText
+                        font.family: Theme.fontFamily
                         font.pixelSize: 13
                         clip: true
                         activeFocusOnTab: true
@@ -631,85 +727,92 @@ PanelWindow {
                         Accessible.description: "Press Enter to list matching wallpapers"
                         onAccepted: window.search()
                     }
+
                     Text {
                         id: placeholder
                         anchors.fill: query
                         verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
-                        // Wallhaven and the Workshop search titles and descriptions, not tags.
-                        text: "Search " + window.fetchSourceName + (["randomwall", "randomworkshop"].includes(window.fetchMode) ? "" : " tags")
+                        text: "Search " + window.fetchSourceName + (["randomwall", "randomworkshop"].includes(window.fetchMode) ? "…" : " tags…")
                         color: Theme.dim
+                        font.family: Theme.fontFamily
                         font.pixelSize: 13
                         visible: !query.text && !query.preeditText
+                        renderType: Text.NativeRendering
                     }
+
+                    Rectangle {
+                        id: clearButton
+                        anchors.right: searchButton.left
+                        anchors.rightMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 18; height: 18; radius: 9
+                        color: clearArea.containsMouse ? Theme.panelRaised : Theme.panel
+                        visible: query.text !== ""
+
+                        Text {
+                            anchors.centerIn: parent
+                            anchors.verticalCenterOffset: -0.5
+                            text: "×"
+                            color: Theme.muted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
+                        MouseArea {
+                            id: clearArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: { query.text = ""; query.forceActiveFocus() }
+                        }
+                    }
+
                     QuietButton {
                         id: searchButton
                         anchors.right: parent.right
                         anchors.rightMargin: 4
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 136; height: 35; radius: 8
-                        text: window.showingResults && service.searching && !service.results.length ? "Searching…" : "Search " + window.fetchSourceName
+                        width: Math.max(88, implicitWidth)
+                        height: 28
+                        radius: 7
+                        fontSize: 12
+                        text: window.showingResults && service.searching && !service.results.length ? "Searching…" : "Search"
                         Accessible.name: "Search " + window.fetchSourceName
                         Accessible.description: "List matching wallpapers without applying one"
                         onClicked: window.search()
                     }
                 }
 
-                // Kept apart from search: it downloads and applies at once.
                 QuietButton {
                     id: randomButton
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    width: 112
-                    height: 43
-                    radius: 11
+                    width: 100
+                    height: 36
+                    radius: 10
                     icon: Component { ShuffleIcon {} }
                     text: window.busyOperation.startsWith("random") ? "Fetching…" : "Random"
                     enabled: !service.busy
                     Accessible.name: "Random " + window.fetchSourceName
-                    Accessible.description: "Download and apply a random " + window.fetchSourceName + " wallpaper matching the tags"
+                    Accessible.description: "Download and apply a random " + window.fetchSourceName + " wallpaper"
                     onClicked: window.fetch(window.fetchMode)
                 }
 
-                QuietButton {
-                    id: favoriteButton
-                    anchors.right: applyButton.left
-                    anchors.rightMargin: 9
-                    anchors.bottom: parent.bottom
-                    width: 127
-                    height: 43
-                    radius: 12
-                    text: "♡  Favorite"
-                    enabled: !service.busy && (window.selectedRemote || (window.selectedPath ? window.previewReady
-                                                                                            : (!!service.catalog.current && !service.currentUncertain)))
-                    Accessible.name: "Favorite"
-                    Accessible.description: "Save the selected wallpaper to favorites"
-                    onClicked: window.favorite()
-                }
-                GlassApplyButton {
-                    id: applyButton
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    width: 171
-                    height: 43
-                    text: window.busyOperation === "Apply" || window.busyOperation === "ApplyResult" ? "Applying…" : "Apply wallpaper"
-                    enabled: !service.busy && (window.selectedRemote || (!!window.selectedPath && window.previewReady))
-                    reducedMotion: AppConfig.reducedMotion
-                    onClicked: window.apply()
-                }
+                // Bottom row: status/shortcuts on left, Favorite + Apply on right.
                 Item {
                     anchors.left: parent.left
                     anchors.right: favoriteButton.left
                     anchors.rightMargin: 12
                     anchors.verticalCenter: applyButton.verticalCenter
-                    height: 31
+                    height: 28
 
                     Rectangle {
                         id: activityDot
                         anchors.left: parent.left
                         anchors.verticalCenter: parent.verticalCenter
                         width: 6; height: 6; radius: 3
-                        color: Theme.accent
+                        color: Theme.primaryAccent
                         visible: !!service.busy
                         SequentialAnimation on opacity {
                             running: activityDot.visible && window.opened && !AppConfig.reducedMotion
@@ -720,16 +823,50 @@ PanelWindow {
                     }
                     Text {
                         anchors.left: activityDot.visible ? activityDot.right : parent.left
-                        anchors.leftMargin: activityDot.visible ? 9 : 0
+                        anchors.leftMargin: activityDot.visible ? 8 : 2
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         elide: Text.ElideRight
-                        color: service.busy ? Theme.muted : service.error ? Theme.danger : service.message ? Theme.success : Theme.muted
-                        text: window.busyLabel || service.error || service.message || ""
-                        font.pixelSize: 12
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 11
+                        renderType: Text.NativeRendering
+                        color: service.busy ? Theme.muted
+                             : service.error ? Theme.danger
+                             : service.message ? Theme.success
+                             : Theme.subtle
+                        text: window.busyLabel || service.error || service.message
+                              || "← → Browse  ·  ↵ Apply  ·  F Favorite  ·  R Random  ·  / Search"
                         Accessible.role: service.error ? Accessible.AlertMessage : Accessible.StaticText
                         Accessible.name: text
                     }
+                }
+
+                QuietButton {
+                    id: favoriteButton
+                    anchors.right: applyButton.left
+                    anchors.rightMargin: 8
+                    anchors.bottom: parent.bottom
+                    width: 112
+                    height: 36
+                    radius: 10
+                    text: "♡  Favorite"
+                    enabled: !service.busy && (window.selectedRemote || (window.selectedPath ? window.previewReady
+                                                                                            : (!!service.catalog.current && !service.currentUncertain)))
+                    Accessible.name: "Favorite"
+                    Accessible.description: "Save the selected wallpaper to favorites"
+                    onClicked: window.favorite()
+                }
+
+                GlassApplyButton {
+                    id: applyButton
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    width: 146
+                    height: 36
+                    text: window.busyOperation === "Apply" || window.busyOperation === "ApplyResult" ? "Applying…" : "Apply Wallpaper"
+                    enabled: !service.busy && (window.selectedRemote || (!!window.selectedPath && window.previewReady))
+                    reducedMotion: AppConfig.reducedMotion
+                    onClicked: window.apply()
                 }
             }
         }

@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Effects
 import ".."
 
 FocusScope {
@@ -25,33 +24,32 @@ FocusScope {
     property real wheelAccumulator: 0
     property real lastWheelT: 0
     property string lastPath: ""
-    property real tiltX: 0
-    property real tiltY: 0
-    property real tiltTargetX: 0
-    property real tiltTargetY: 0
-    property real tiltVelocityX: 0
-    property real tiltVelocityY: 0
-    readonly property bool tiltMoving: Math.abs(tiltX - tiltTargetX) + Math.abs(tiltY - tiltTargetY) + Math.abs(tiltVelocityX) + Math.abs(tiltVelocityY) > 0.001
     readonly property bool focusVisible: activeFocus && !pointerFocus
     readonly property int count: items.length
     readonly property int windowSize: 9
-    readonly property int firstVisibleIndex: Math.max(0, Math.min(Math.max(0, count - windowSize), Math.floor(progress) - 4))
     readonly property var selectedItem: items.length > 0 ? items[Math.min(activeIndex, items.length - 1)] : null
-    // Card geometry follows the stage so the gallery can shrink on short screens.
-    readonly property real cardWidth: Math.min(stage.width * 0.56, 330, (stage.height - 29) * 330 / 154)
-    readonly property real cardHeight: cardWidth * 154 / 330
-    readonly property real unit: cardWidth / 330
+
+    // True 16:9 filmstrip cards sized to the strip height.
+    readonly property real cardHeight: Math.max(58, Math.min(84, height - 10))
+    readonly property real cardWidth: Math.round(cardHeight * 16 / 9)
+    readonly property real cardGap: 10
+    readonly property real cardStep: cardWidth + cardGap
+    // Keep the strip full edge-to-edge instead of leaving a dead void on index 0 or count - 1.
+    readonly property real visibleSpan: stage.width > 0 ? Math.max(1, (stage.width - 12) / cardStep) : 4
+    readonly property real viewCenter: count <= visibleSpan
+        ? Math.max(0, (count - 1) / 2)
+        : clamp(progress, (visibleSpan - 1) / 2, count - 1 - (visibleSpan - 1) / 2)
+    readonly property int firstVisibleIndex: Math.max(0, Math.min(Math.max(0, count - windowSize), Math.floor(viewCenter) - 4))
     signal selected(var item)
 
     activeFocusOnTab: true
-    implicitHeight: 218
+    implicitHeight: 94
     Accessible.role: Accessible.List
     Accessible.name: "Wallpapers"
     Accessible.description: selectedItem
         ? selectedItem.name + (selectedItem.applied ? ", current wallpaper" : "") + ", " + (activeIndex + 1) + " of " + count
         : loading ? loadingText : emptyText
 
-    function seeded(n) { const v = Math.sin(n * 12.9898) * 43758.5453; return v - Math.floor(v) }
     function clamp(v, min, max) { return Math.min(max, Math.max(min, v)) }
     // Search results have no file yet, so they are identified by their key.
     function keyOf(item) { return item ? (item.key || item.path) : "" }
@@ -72,8 +70,6 @@ FocusScope {
         let next = 0
         let found = false
         if (lastPath) {
-            // Derived bindings can still contain the previous collection's
-            // length while onItemsChanged is being delivered.
             for (let i = 0; i < items.length; i++) {
                 if (keyOf(items[i]) === lastPath) { next = i; found = true; break }
             }
@@ -90,7 +86,6 @@ FocusScope {
         lastPath = keyOf(item)
         selected(item)
     }
-    // Topmost visible card under a stage point, or -1.
     function cardAt(x, y) {
         let hit = -1
         let hitZ = -Infinity
@@ -137,39 +132,21 @@ FocusScope {
 
     FrameAnimation {
         running: root.active && root.visible && !root.reducedMotion &&
-                 ((!root.dragging && Math.abs(root.progress - root.target) + Math.abs(root.springVelocity) > 0.001) || root.tiltMoving)
+                 !root.dragging && Math.abs(root.progress - root.target) + Math.abs(root.springVelocity) > 0.001
         onTriggered: {
-            // Synchronised with vsync; long frames are clamped so the spring stays stable.
             const dt = Math.min(frameTime, 1 / 30)
-            if (!root.dragging) {
-                root.springVelocity += ((root.target - root.progress) * 150 - root.springVelocity * 24) * dt
-                root.progress += root.springVelocity * dt
-                if (Math.abs(root.progress - root.target) < 0.001 && Math.abs(root.springVelocity) < 0.01) {
-                    root.progress = root.target
-                    root.springVelocity = 0
-                }
+            root.springVelocity += ((root.target - root.progress) * 190 - root.springVelocity * 26) * dt
+            root.progress += root.springVelocity * dt
+            if (Math.abs(root.progress - root.target) < 0.001 && Math.abs(root.springVelocity) < 0.01) {
+                root.progress = root.target
+                root.springVelocity = 0
             }
-            root.tiltVelocityX += ((root.tiltTargetX - root.tiltX) * 110 - root.tiltVelocityX * 16) * dt
-            root.tiltVelocityY += ((root.tiltTargetY - root.tiltY) * 110 - root.tiltVelocityY * 16) * dt
-            root.tiltX += root.tiltVelocityX * dt
-            root.tiltY += root.tiltVelocityY * dt
         }
     }
 
-    Rectangle {
+    Item {
         id: stage
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: Math.max(96, root.height - 37)
-        radius: 13
-        color: Theme.stage
-        border.color: Theme.border
-
-        Rectangle {
-            x: 17; y: 1; width: parent.width - 34; height: 1
-            color: Theme.sheen
-        }
+        anchors.fill: parent
 
         Text {
             anchors.centerIn: parent
@@ -178,125 +155,94 @@ FocusScope {
             wrapMode: Text.Wrap
             text: root.count > 0 ? "" : root.loading ? root.loadingText : root.emptyText
             color: Theme.muted
-            font.pixelSize: 13
+            font.family: Theme.fontFamily
+            font.pixelSize: 12
+            renderType: Text.NativeRendering
         }
 
         RoundedClip {
             anchors.fill: parent
-            radius: stage.radius
+            radius: 10
 
-            Item {
-                id: scene
-                anchors.fill: parent
-                transform: [
-                    Rotation { origin.x: scene.width / 2; origin.y: scene.height / 2; axis.x: 0; axis.y: 1; axis.z: 0; angle: root.reducedMotion ? 0 : root.tiltX },
-                    Rotation { origin.x: scene.width / 2; origin.y: scene.height / 2; axis.x: 1; axis.y: 0; axis.z: 0; angle: root.reducedMotion ? 0 : root.tiltY }
-                ]
-                Repeater {
-                    id: cards
-                    model: root.windowSize
-                    delegate: Item {
-                        id: card
-                        // A delegate keeps its wallpaper while it stays inside the
-                        // window; only the one that wraps around is rebound.
-                        readonly property int cardIndex: root.firstVisibleIndex + ((index - root.firstVisibleIndex) % root.windowSize + root.windowSize) % root.windowSize
-                        readonly property var wallpaper: root.items[cardIndex] || null
-                        readonly property real d: cardIndex - root.progress
-                        readonly property real a: Math.abs(d)
-                        readonly property real sat: Math.min(a, 1)
-                        readonly property real jx: (root.seeded(cardIndex * 3 + 1) - 0.5) * 64 * root.unit
-                        readonly property real jy: (root.seeded(cardIndex * 3 + 2) - 0.5) * 84 * root.unit
-                        readonly property real jr: (root.seeded(cardIndex * 3 + 3) - 0.5) * 9
-                        readonly property real projection: root.reducedMotion ? 1 : 1100 / (1100 + a * 240)
-                        width: root.cardWidth
-                        height: root.cardHeight
-                        x: stage.width / 2 - width / 2 + (d * 200 * root.unit + jx * sat) * projection
-                        y: stage.height / 2 - height / 2 + jy * sat * projection
-                        scale: root.reducedMotion ? (cardIndex === root.activeIndex ? 1 : 0.88) : (1 - Math.min(a * 0.08, 0.32)) * projection
-                        rotation: root.reducedMotion ? 0 : jr * sat
-                        opacity: root.reducedMotion ? (a < 2 ? 1 : 0) : a < 1 ? 1 - a * 0.25 : a < 2 ? 0.75 - (a - 1) * 0.35 : Math.max(0, 0.4 - (a - 2) * 0.4)
-                        z: 100 - Math.round(a * 10)
-                        visible: !!wallpaper && a < 3.2
-                        transform: Rotation {
-                            origin.x: card.width / 2
-                            origin.y: card.height / 2
-                            axis.x: 0; axis.y: 1; axis.z: 0
-                            angle: root.reducedMotion ? 0 : Math.max(-3.2, Math.min(3.2, card.d)) * -16
+            Repeater {
+                id: cards
+                model: root.windowSize
+                delegate: Item {
+                    id: card
+                    readonly property int cardIndex: root.firstVisibleIndex + ((index - root.firstVisibleIndex) % root.windowSize + root.windowSize) % root.windowSize
+                    readonly property var wallpaper: root.items[cardIndex] || null
+                    readonly property real d: cardIndex - root.viewCenter
+                    readonly property real selDist: Math.abs(cardIndex - root.progress)
+                    readonly property bool isSelected: cardIndex === root.activeIndex
+                    width: root.cardWidth
+                    height: root.cardHeight
+                    x: stage.width / 2 - width / 2 + d * root.cardStep
+                    y: (stage.height - height) / 2
+                    scale: root.reducedMotion ? (isSelected ? 1.0 : 0.94)
+                                              : 1.0 - Math.min(selDist, 1.0) * 0.065
+                    opacity: root.reducedMotion ? 1.0
+                                                : 1.0 - Math.min(selDist, 1.0) * 0.26
+                    z: isSelected ? 20 : 10
+                    visible: !!wallpaper && Math.abs(d) < (root.visibleSpan / 2 + 1.4)
+
+                    Rectangle {
+                        id: cardVisual
+                        anchors.fill: parent
+                        radius: 9
+                        color: Theme.cardBase
+
+                        RoundedClip {
+                            anchors.fill: parent
+                            radius: cardVisual.radius
+
+                            Image {
+                                id: thumb
+                                anchors.fill: parent
+                                source: card.visible && card.wallpaper ? card.wallpaper.url : ""
+                                sourceSize.width: 360
+                                sourceSize.height: 204
+                                asynchronous: true
+                                fillMode: Image.PreserveAspectCrop
+                                retainWhileLoading: true
+                            }
+                            Text {
+                                anchors.centerIn: parent
+                                visible: thumb.status === Image.Error
+                                text: "No preview"
+                                color: Theme.muted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 11
+                            }
+                            // Active desktop marker: clean tiny dot pill.
+                            Rectangle {
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: 6
+                                width: 8; height: 8; radius: 4
+                                color: Theme.success
+                                border.color: Theme.scrim
+                                border.width: 1
+                                visible: !!card.wallpaper && card.wallpaper.applied
+                            }
                         }
 
+                        // Specular hairline frame overlaid on top of the image.
                         Rectangle {
-                            id: cardVisual
                             anchors.fill: parent
-                            radius: 9
-                            // Opaque, so a loading or broken card never shows its neighbours through it.
-                            color: Theme.cardBase
-                            border.color: card.cardIndex === root.activeIndex ? Theme.selectedEdge : Theme.border
-                            border.width: 1
-                            layer.enabled: !root.reducedMotion && card.visible && GraphicsInfo.api !== GraphicsInfo.Software
-                            layer.effect: MultiEffect {
-                                blurEnabled: true
-                                blurMax: 8
-                                blur: Math.min(card.a * 2, 5) / 8
-                            }
-
-                            RoundedClip {
-                                anchors.fill: parent
-                                anchors.margins: 2
-                                radius: cardVisual.radius - 2
-
-                                Image {
-                                    id: thumb
-                                    anchors.fill: parent
-                                    source: card.visible && card.wallpaper ? card.wallpaper.url : ""
-                                    sourceSize.width: 540
-                                    sourceSize.height: 310
-                                    asynchronous: true
-                                    fillMode: Image.PreserveAspectCrop
-                                    retainWhileLoading: true
-                                }
-                                Text {
-                                    anchors.centerIn: parent
-                                    visible: thumb.status === Image.Error
-                                    text: "Preview unavailable"
-                                    color: Theme.muted
-                                    font.pixelSize: 12
-                                }
-                                Rectangle {
-                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                                    height: 26
-                                    gradient: Gradient {
-                                        GradientStop { position: 0; color: "#40ffffff" }
-                                        GradientStop { position: 1; color: "#00ffffff" }
-                                    }
-                                }
-                                Rectangle {
-                                    anchors.left: parent.left
-                                    anchors.bottom: parent.bottom
-                                    anchors.margins: 8
-                                    width: currentLabel.implicitWidth + 14
-                                    height: 18
-                                    radius: 5
-                                    color: Theme.scrim
-                                    visible: !!card.wallpaper && card.wallpaper.applied
-                                    Text {
-                                        id: currentLabel
-                                        anchors.centerIn: parent
-                                        text: "CURRENT"
-                                        color: Theme.foreground
-                                        font.pixelSize: 10
-                                        font.weight: Font.DemiBold
-                                        font.letterSpacing: 0.4
-                                    }
-                                }
-                            }
+                            radius: cardVisual.radius
+                            color: "transparent"
+                            border.color: card.isSelected ? Theme.selectedEdge : Theme.edge
+                            border.width: card.isSelected ? 2 : 1
                         }
                     }
                 }
             }
 
+            // Soft edge fades when items extend beyond the visible rail.
             Rectangle {
-                width: 68; height: parent.height
+                width: 44; height: parent.height
                 anchors.left: parent.left
+                visible: root.count > root.visibleSpan && root.viewCenter > (root.visibleSpan - 1) / 2 + 0.05
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
                     GradientStop { position: 0; color: Theme.fade }
@@ -304,8 +250,9 @@ FocusScope {
                 }
             }
             Rectangle {
-                width: 68; height: parent.height
+                width: 44; height: parent.height
                 anchors.right: parent.right
+                visible: root.count > root.visibleSpan && root.viewCenter < root.count - 1 - (root.visibleSpan - 1) / 2 - 0.05
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
                     GradientStop { position: 0; color: Theme.alpha(Theme.fade, 0) }
@@ -317,16 +264,14 @@ FocusScope {
         MouseArea {
             id: stageArea
             anchors.fill: parent
-            z: 200
+            z: 100
             hoverEnabled: true
-            cursorShape: root.count === 0 ? Qt.ArrowCursor : root.dragging ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+            cursorShape: root.count === 0 ? Qt.ArrowCursor : root.dragging ? Qt.ClosedHandCursor : Qt.PointingHandCursor
             onPressed: mouse => {
                 if (root.count === 0) { mouse.accepted = false; return }
                 root.pointerFocus = true
                 root.forceActiveFocus()
                 root.dragging = true
-                root.tiltTargetX = 0
-                root.tiltTargetY = 0
                 root.startX = mouse.x
                 root.base = root.progress
                 root.lastX = mouse.x
@@ -335,19 +280,14 @@ FocusScope {
                 root.moved = 0
             }
             onPositionChanged: mouse => {
-                if (!root.dragging) {
-                    root.tiltTargetX = (mouse.x / width * 2 - 1) * 4
-                    root.tiltTargetY = -(mouse.y / height * 2 - 1) * 3
-                    return
-                }
+                if (!root.dragging) return
                 const dx = mouse.x - root.startX
                 root.moved = Math.max(root.moved, Math.abs(dx))
                 const now = Date.now(), dt = now - root.lastT
                 if (dt > 0) root.pointerVelocity = (mouse.x - root.lastX) / dt
                 root.lastX = mouse.x
                 root.lastT = now
-                const step = stage.width * 0.45
-                let raw = root.base - dx / step
+                let raw = root.base - dx / root.cardStep
                 if (raw < 0) raw *= 0.35
                 else if (raw > root.count - 1) raw = root.count - 1 + (raw - root.count + 1) * 0.35
                 root.progress = raw
@@ -360,8 +300,6 @@ FocusScope {
                 if (root.moved < 6) {
                     const hit = root.cardAt(mouse.x, mouse.y)
                     if (hit >= 0) root.goTo(hit)
-                    else if (mouse.x < stage.width * 0.35) root.goTo(root.activeIndex - 1)
-                    else if (mouse.x > stage.width * 0.65) root.goTo(root.activeIndex + 1)
                     else root.goTo(root.activeIndex)
                     return
                 }
@@ -371,47 +309,57 @@ FocusScope {
                 root.goTo(next)
             }
             onCanceled: { root.dragging = false; root.goTo(Math.round(root.progress)) }
-            onExited: { root.tiltTargetX = 0; root.tiltTargetY = 0 }
             onWheel: wheel => { wheel.accepted = root.wheelBy(wheel) }
+        }
+
+        // Floating glass navigation chevrons on the edges.
+        Repeater {
+            model: [-1, 1]
+            delegate: Rectangle {
+                id: navChip
+                readonly property bool available: modelData < 0 ? root.activeIndex > 0 : root.activeIndex < root.count - 1
+                anchors.verticalCenter: parent.verticalCenter
+                x: modelData < 0 ? 6 : parent.width - width - 6
+                z: 150
+                width: 28; height: 28; radius: 14
+                color: chipArea.containsMouse ? Theme.pillHover : Theme.pill
+                border.color: Theme.edge
+                border.width: 1
+                opacity: available && (stageArea.containsMouse || chipArea.containsMouse || root.focusVisible) ? 1 : 0
+                visible: opacity > 0
+                Behavior on opacity { NumberAnimation { duration: root.reducedMotion ? 0 : Theme.fast } }
+                Accessible.role: Accessible.Button
+                Accessible.name: modelData < 0 ? "Previous wallpaper" : "Next wallpaper"
+                Accessible.onPressAction: if (available) root.goTo(root.activeIndex + modelData)
+
+                Text {
+                    anchors.centerIn: parent
+                    anchors.verticalCenterOffset: -1
+                    text: modelData < 0 ? "‹" : "›"
+                    color: Theme.foreground
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 18
+                    font.weight: Font.Medium
+                }
+                MouseArea {
+                    id: chipArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    enabled: navChip.available
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.goTo(root.activeIndex + modelData)
+                }
+            }
         }
     }
 
     Rectangle {
         anchors.fill: stage
-        anchors.margins: -3
-        radius: stage.radius + 3
+        anchors.margins: -2
+        radius: 12
         color: "transparent"
-        border.color: Theme.foreground
+        border.color: Theme.focusEdge
         border.width: Theme.focusWidth
         visible: root.focusVisible
-    }
-
-    Row {
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        spacing: 10
-        Repeater {
-            model: [-1, 1]
-            delegate: Rectangle {
-                id: chip
-                readonly property bool available: modelData < 0 ? root.activeIndex > 0 : root.activeIndex < root.count - 1
-                width: 43; height: 28; radius: 7
-                color: chipArea.pressed ? Theme.panelPressed : chipArea.containsMouse ? Theme.panelRaised : Theme.panel
-                border.color: Theme.border
-                opacity: available ? 1 : 0.4
-                Accessible.role: Accessible.Button
-                Accessible.name: modelData < 0 ? "Previous wallpaper" : "Next wallpaper"
-                Accessible.onPressAction: if (available) root.goTo(root.activeIndex + modelData)
-                Text { anchors.centerIn: parent; text: modelData < 0 ? "‹" : "›"; color: Theme.foreground; font.pixelSize: 22 }
-                MouseArea {
-                    id: chipArea
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    enabled: chip.available
-                    cursorShape: chip.available ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onClicked: root.goTo(root.activeIndex + modelData)
-                }
-            }
-        }
     }
 }
