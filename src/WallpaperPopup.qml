@@ -36,49 +36,19 @@ PanelWindow {
     property string sourceBeforeResults: "recent"
     property string searchedText: ""
     property bool focusResults: false
-    readonly property string resultsSourceName: sourceLabel(service.resultsSource)
-    readonly property string resultsSubject: service.resultsWords && service.resultsWords.length
-        ? "“" + service.resultsWords.join(" ") + "”" : "Top"
-    readonly property string resultsCaption: !showingResults ? ""
-        : resultsSubject + " · " + gallery.count + (service.resultsMore ? "+" : "")
-          + (service.searching ? " · loading…" : service.searchError ? " · error" : "")
     readonly property var galleryItems: showingResults ? resultItems(service.results, service.resultsSource)
                                                        : sourceItems(sourceKey)
-    readonly property string selectedTitle: {
-        if (!selectedItem || !selectedItem.name) return ""
-        return selectedItem.remote ? selectedItem.name : selectedItem.name.replace(/\.[^.]+$/, "")
-    }
-    readonly property string selectedMeta: {
-        if (!selectedItem) return ""
-        const parts = []
-        if (selectedItem.width > 0 && selectedItem.height > 0)
-            parts.push(selectedItem.width + "×" + selectedItem.height)
-        else if (heroImage.status === Image.Ready && heroImage.sourceSize.width > 0 && !selectedRemote)
-            parts.push(sourceLabel(selectedItem.source || sourceKey))
-        if (selectedItem.source) {
-            const label = sourceLabel(selectedItem.source)
-            if (label && parts.indexOf(label) < 0) parts.push(label)
-        }
-        if (gallery.count > 0)
-            parts.push((gallery.activeIndex + 1) + " / " + gallery.count + (showingResults && service.resultsMore ? "+" : ""))
-        return parts.join("  ·  ")
-    }
     readonly property string busyOperation: service && service.busy ? String(service.operation || "") : ""
     readonly property string busyLabel: busyOperation === "" ? ""
-        : busyOperation === "Apply" ? "Applying wallpaper…"
-        : service.operationSource === "workshop" && busyOperation.endsWith("Result")
-            ? "Downloading from Steam Workshop…"
-        : busyOperation === "ApplyResult" ? "Downloading and applying…"
-        : busyOperation === "Favorite" ? "Saving to favorites…"
-        : busyOperation === "FavoriteResult" ? "Downloading to favorites…"
-        : commandLabel(busyOperation) ? "Fetching random " + commandLabel(busyOperation) + "…"
-        : "Working…"
+        : busyOperation === "Apply" ? "Applying…"
+        : busyOperation === "ApplyResult" || busyOperation === "FavoriteResult" ? "Downloading…"
+        : busyOperation === "Favorite" ? "Saving…"
+        : "Fetching…"
     readonly property string heroPlaceholder: previewError ? previewError
         : !gallery.selectedItem ? (showingResults
-            ? (service.searching ? "Searching " + resultsSourceName + "…"
-               : service.searchError || "No " + resultsSourceName + " results for " + resultsSubject)
-            : service.scanning ? "Loading wallpapers…" : "No wallpapers in this collection")
-        : heroImage.status === Image.Loading && !displayedUrl && !(selectedRemote && heroThumb.status === Image.Ready) ? "Loading preview…"
+            ? (service.searching ? "Searching…" : service.searchError || "No results")
+            : service.scanning ? "Loading…" : "No wallpapers")
+        : heroImage.status === Image.Loading && !displayedUrl && !(selectedRemote && heroThumb.status === Image.Ready) ? "Loading…"
         : ""
     // Logical screen size; the popup shrinks cleanly on shorter screens.
     readonly property int screenWidth: screen ? screen.width : 1920
@@ -475,114 +445,39 @@ PanelWindow {
                         Behavior on opacity { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : 220; easing.type: Easing.OutCubic } }
                     }
 
-                    // Bottom gradient scrim for legible metadata over any wallpaper.
+                    // Top floating back pill when viewing search results.
                     Rectangle {
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.bottom: parent.bottom
-                        height: 76
-                        visible: !!gallery.selectedItem && !window.heroPlaceholder
-                        gradient: Gradient {
-                            GradientStop { position: 0; color: Theme.alpha(Theme.shade, 0) }
-                            GradientStop { position: 0.45; color: Theme.alpha(Theme.shade, 0.35) }
-                            GradientStop { position: 1; color: Theme.shade }
-                        }
-                    }
-
-                    // Top floating search-results pill (Back + result summary).
-                    Row {
+                        id: backPill
                         anchors.left: parent.left
                         anchors.top: parent.top
                         anchors.margins: 12
-                        spacing: 8
+                        width: backLabel.implicitWidth + 20
+                        height: 28
+                        radius: 14
+                        color: backArea.containsMouse ? Theme.pillHover : Theme.pill
+                        border.color: Theme.edge
+                        border.width: 1
                         visible: window.showingResults
-
-                        Rectangle {
-                            id: backPill
-                            width: backLabel.implicitWidth + 20
-                            height: 28
-                            radius: 14
-                            color: backArea.containsMouse ? Theme.pillHover : Theme.pill
-                            border.color: Theme.edge
-                            border.width: 1
-                            Accessible.role: Accessible.Button
-                            Accessible.name: "Back to " + window.sourceLabel(window.sourceBeforeResults)
-                            Accessible.onPressAction: window.closeResults(true)
-
-                            Text {
-                                id: backLabel
-                                anchors.centerIn: parent
-                                text: "‹  " + window.sourceLabel(window.sourceBeforeResults)
-                                color: Theme.foreground
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 12
-                                font.weight: Font.Medium
-                                renderType: Text.NativeRendering
-                            }
-                            MouseArea {
-                                id: backArea
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: window.closeResults(false)
-                            }
-                        }
-
-                        Rectangle {
-                            height: 28
-                            width: Math.min(captionLabel.implicitWidth + 22, hero.width - backPill.width - 40)
-                            radius: 14
-                            color: Theme.pill
-                            border.color: Theme.border
-                            border.width: 1
-                            visible: window.resultsCaption !== ""
-
-                            Text {
-                                id: captionLabel
-                                anchors.centerIn: parent
-                                width: Math.min(implicitWidth, parent.width - 20)
-                                elide: Text.ElideRight
-                                text: window.resultsCaption
-                                color: Theme.foreground
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 12
-                                font.weight: Font.Medium
-                                renderType: Text.NativeRendering
-                            }
-                        }
-                    }
-
-                    // Bottom-left metadata overlay: clean title + resolution/source/index.
-                    Column {
-                        anchors.left: parent.left
-                        anchors.right: currentBadge.visible ? currentBadge.left : parent.right
-                        anchors.bottom: parent.bottom
-                        anchors.leftMargin: 14
-                        anchors.rightMargin: 14
-                        anchors.bottomMargin: 11
-                        spacing: 2
-                        visible: !!gallery.selectedItem && !window.heroPlaceholder
+                        Accessible.role: Accessible.Button
+                        Accessible.name: "Back"
+                        Accessible.onPressAction: window.closeResults(true)
 
                         Text {
-                            width: parent.width
-                            elide: Text.ElideRight
-                            text: window.selectedTitle
-                            color: Qt.rgba(1, 1, 1, 0.96)
+                            id: backLabel
+                            anchors.centerIn: parent
+                            text: "‹  Back"
+                            color: Theme.foreground
                             font.family: Theme.fontFamily
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
                             renderType: Text.NativeRendering
                         }
-                        Text {
-                            width: parent.width
-                            elide: Text.ElideRight
-                            visible: text !== ""
-                            text: window.selectedMeta
-                            color: Qt.rgba(1, 1, 1, 0.72)
-                            font.family: Theme.fontFamily
-                            font.pixelSize: 11
-                            font.weight: Font.Normal
-                            renderType: Text.NativeRendering
+                        MouseArea {
+                            id: backArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: window.closeResults(false)
                         }
                     }
 
@@ -663,8 +558,8 @@ PanelWindow {
                 id: gallery
                 active: window.opened
                 loading: window.showingResults ? service.searching : service.scanning
-                loadingText: window.showingResults ? "Searching " + window.resultsSourceName + "…" : "Loading wallpapers…"
-                emptyText: window.showingResults ? (service.searchError || "No results") : "No wallpapers in this collection"
+                loadingText: window.showingResults ? "Searching…" : "Loading…"
+                emptyText: window.showingResults ? (service.searchError || "No results") : "No wallpapers"
                 anchors.bottom: bottom.top
                 anchors.bottomMargin: 12
                 anchors.left: parent.left
@@ -821,7 +716,7 @@ PanelWindow {
                         anchors.fill: query
                         verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
-                        text: ["randomwall", "randomworkshop"].includes(window.fetchMode) ? "Search wallpapers…" : "Search tags…"
+                        text: "Search"
                         color: Theme.dim
                         font.family: Theme.fontFamily
                         font.pixelSize: 13
@@ -921,9 +816,8 @@ PanelWindow {
                         color: service.busy ? Theme.muted
                              : service.error ? Theme.danger
                              : service.message ? Theme.success
-                             : Theme.subtle
-                        text: window.busyLabel || service.error || service.message
-                              || "← → Browse  ·  ↵ Apply  ·  F Favorite  ·  R Random  ·  / Search"
+                             : Theme.muted
+                        text: window.busyLabel || service.error || service.message || ""
                         Accessible.role: service.error ? Accessible.AlertMessage : Accessible.StaticText
                         Accessible.name: text
                     }
@@ -934,14 +828,13 @@ PanelWindow {
                     anchors.right: applyButton.left
                     anchors.rightMargin: 8
                     anchors.bottom: parent.bottom
-                    width: 112
+                    width: 104
                     height: 36
                     radius: 10
-                    text: "♡  Favorite"
+                    text: "♡ Favorite"
                     enabled: !service.busy && (window.selectedRemote || (window.selectedPath ? window.previewReady
                                                                                             : (!!service.catalog.current && !service.currentUncertain)))
                     Accessible.name: "Favorite"
-                    Accessible.description: "Save the selected wallpaper to favorites"
                     onClicked: window.favorite()
                 }
 
@@ -949,9 +842,9 @@ PanelWindow {
                     id: applyButton
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
-                    width: 146
+                    width: 112
                     height: 36
-                    text: window.busyOperation === "Apply" || window.busyOperation === "ApplyResult" ? "Applying…" : "Apply Wallpaper"
+                    text: window.busyOperation === "Apply" || window.busyOperation === "ApplyResult" ? "Applying…" : "Apply"
                     enabled: !service.busy && (window.selectedRemote || (!!window.selectedPath && window.previewReady))
                     reducedMotion: AppConfig.reducedMotion
                     onClicked: window.apply()
@@ -966,16 +859,16 @@ PanelWindow {
                 onPressed: window.sourceMenuOpen = false
             }
 
-            // macOS-style frosted popover opening above the source picker pill.
+            // Compact macOS pop-up menu above the source picker pill.
             Rectangle {
                 id: sourcePopover
                 z: 50
                 anchors.left: bottom.left
                 anchors.bottom: bottom.top
                 anchors.bottomMargin: 6
-                width: 248
+                width: 152
                 height: menuColumn.implicitHeight + 10
-                radius: 12
+                radius: 11
                 color: Theme.popover
                 border.color: Theme.edge
                 border.width: 1
@@ -985,12 +878,6 @@ PanelWindow {
                 transformOrigin: Item.BottomLeft
                 Behavior on opacity { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast; easing.type: Easing.OutCubic } }
                 Behavior on scale { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast; easing.type: Easing.OutCubic } }
-
-                Rectangle {
-                    x: 12; y: 1
-                    width: parent.width - 24; height: 1
-                    color: Theme.sheen
-                }
 
                 Column {
                     id: menuColumn
@@ -1006,17 +893,17 @@ PanelWindow {
                             id: menuItem
                             readonly property bool active: modelData.command === window.fetchMode
                             width: menuColumn.width
-                            height: 40
-                            radius: 8
+                            height: 30
+                            radius: 7
                             color: itemArea.containsMouse ? Theme.panelRaised
                                  : active ? Theme.panel : "transparent"
                             Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : 100 } }
 
                             Row {
                                 anchors.fill: parent
-                                anchors.leftMargin: 10
-                                anchors.rightMargin: 10
-                                spacing: 8
+                                anchors.leftMargin: 9
+                                anchors.rightMargin: 9
+                                spacing: 7
 
                                 Text {
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1028,29 +915,16 @@ PanelWindow {
                                     font.weight: Font.Bold
                                 }
 
-                                Column {
+                                Text {
                                     anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - 20
-                                    spacing: 1
-                                    Text {
-                                        width: parent.width
-                                        elide: Text.ElideRight
-                                        text: modelData.label
-                                        color: Theme.foreground
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 12
-                                        font.weight: menuItem.active ? Font.DemiBold : Font.Medium
-                                        renderType: Text.NativeRendering
-                                    }
-                                    Text {
-                                        width: parent.width
-                                        elide: Text.ElideRight
-                                        text: modelData.hint
-                                        color: Theme.muted
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 10
-                                        renderType: Text.NativeRendering
-                                    }
+                                    width: parent.width - 19
+                                    elide: Text.ElideRight
+                                    text: modelData.label
+                                    color: Theme.foreground
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: 12
+                                    font.weight: menuItem.active ? Font.DemiBold : Font.Medium
+                                    renderType: Text.NativeRendering
                                 }
                             }
 
