@@ -81,9 +81,9 @@ Singleton {
     readonly property color brightBackdrop: over(background, Qt.rgba(1, 1, 1, 1))
 
     readonly property color background: alpha(surfaceBase, 0.80)
-    readonly property color panel: alpha(Qt.rgba(1, 1, 1, 1), 0.065)
-    readonly property color panelRaised: alpha(Qt.rgba(1, 1, 1, 1), 0.115)
-    readonly property color panelPressed: alpha(Qt.rgba(1, 1, 1, 1), 0.045)
+    readonly property color panel: alpha(Qt.rgba(1, 1, 1, 1), 0.09)
+    readonly property color panelRaised: alpha(Qt.rgba(1, 1, 1, 1), 0.15)
+    readonly property color panelPressed: alpha(Qt.rgba(1, 1, 1, 1), 0.06)
     readonly property color segmentTrack: alpha(Qt.rgba(0, 0, 0, 1), 0.28)
     readonly property color segmentActive: alpha(Qt.rgba(1, 1, 1, 1), 0.14)
     readonly property color field: alpha(Qt.rgba(0, 0, 0, 1), 0.26)
@@ -124,22 +124,21 @@ Singleton {
     readonly property color success: "#6ee7b7"
     readonly property color selectionText: readable(base, accent, 4.5)
 
-    // Luminous macOS-style primary accent fill with crisp white label.
-    readonly property color primaryAccent: accent.hslSaturation > 0.12
-        ? Qt.hsla(accent.hslHue, Math.min(0.84, Math.max(0.48, accent.hslSaturation)),
-                  Math.min(0.46, Math.max(0.36, accent.hslLightness)), 1)
-        : Qt.rgba(0.04, 0.46, 0.96, 1)
-    readonly property color primaryGlassTop: alpha(mix(primaryAccent, Qt.rgba(1, 1, 1, 1), 0.16), 0.96)
-    readonly property color primaryGlassMiddle: alpha(primaryAccent, 0.96)
-    readonly property color primaryGlassBottom: alpha(mix(primaryAccent, Qt.rgba(0, 0, 0, 1), 0.16), 0.98)
-    readonly property color primaryGlassEdge: alpha(mix(primaryAccent, Qt.rgba(1, 1, 1, 1), 0.34), 0.58)
-    readonly property color primaryGlassEdgeHover: alpha(mix(primaryAccent, Qt.rgba(1, 1, 1, 1), 0.54), 0.80)
-    readonly property color primaryGlassSheen: alpha(Qt.rgba(1, 1, 1, 1), 0.24)
-    readonly property color primaryGlassLine: alpha(Qt.rgba(1, 1, 1, 1), 0.42)
-    readonly property color primaryGlassFloor: alpha(Qt.rgba(0, 0, 0, 1), 0.24)
-    readonly property color primaryGlassText: contrast(Qt.rgba(1, 1, 1, 1), primaryAccent) >= 3.8
-        ? Qt.rgba(1, 1, 1, 1)
-        : readable(Qt.rgba(1, 1, 1, 1), primaryAccent, 4.5)
+    // Clean monochrome primary button (flat off-white on dark glass).
+    readonly property color primaryAccent: Qt.rgba(0.95, 0.95, 0.97, 1)
+    readonly property color primaryFill: Qt.rgba(0.94, 0.94, 0.96, 1)
+    readonly property color primaryHover: Qt.rgba(1, 1, 1, 1)
+    readonly property color primaryPressed: Qt.rgba(0.84, 0.84, 0.87, 1)
+    readonly property color primaryText: Qt.rgba(0.07, 0.08, 0.10, 1)
+    readonly property color primaryGlassTop: primaryFill
+    readonly property color primaryGlassMiddle: primaryFill
+    readonly property color primaryGlassBottom: primaryFill
+    readonly property color primaryGlassEdge: "transparent"
+    readonly property color primaryGlassEdgeHover: "transparent"
+    readonly property color primaryGlassSheen: "transparent"
+    readonly property color primaryGlassLine: "transparent"
+    readonly property color primaryGlassFloor: "transparent"
+    readonly property color primaryGlassText: primaryText
 
     readonly property int focusWidth: 2
     readonly property int radius: 22

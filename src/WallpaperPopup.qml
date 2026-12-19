@@ -291,29 +291,14 @@ PanelWindow {
         onCleared: window.requestClose()
     }
 
-    // Smoked Liquid Glass window sheet.
+    // Clean dark translucent window sheet.
     Rectangle {
         id: glassShell
         anchors.fill: parent
         radius: Theme.radius
         color: Theme.background
-        border.color: Theme.edge
+        border.color: Theme.border
         border.width: 1
-    }
-
-    Rectangle {
-        anchors { left: glassShell.left; right: glassShell.right; top: glassShell.top; margins: 1 }
-        height: 96
-        radius: Theme.radius - 1
-        gradient: Gradient {
-            GradientStop { position: 0; color: Theme.glow }
-            GradientStop { position: 1; color: Theme.alpha(Theme.glow, 0) }
-        }
-    }
-
-    Rectangle {
-        x: 24; y: 1; width: Math.max(0, window.width - 48); height: 1
-        color: Theme.sheen
     }
 
     FocusScope {
@@ -624,8 +609,8 @@ PanelWindow {
                             color: pickerArea.pressed ? Theme.panelPressed
                                  : (pickerArea.containsMouse || window.sourceMenuOpen) ? Theme.panelRaised
                                  : Theme.panel
-                            border.color: sourcePicker.focusVisible || window.sourceMenuOpen ? Theme.focusEdge : Theme.border
-                            border.width: sourcePicker.focusVisible ? Theme.focusWidth : 1
+                            border.color: sourcePicker.focusVisible ? Theme.focusEdge : "transparent"
+                            border.width: sourcePicker.focusVisible ? Theme.focusWidth : 0
                             Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast } }
                         }
 

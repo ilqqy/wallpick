@@ -21,7 +21,7 @@ Rectangle {
     border.color: Theme.border
     border.width: 1
 
-    // Sliding glass pill behind the active segment.
+    // Sliding pill behind the active segment.
     Rectangle {
         id: indicator
         readonly property Item targetItem: root.activeIndex >= 0 && segments.count > root.activeIndex ? segments.itemAt(root.activeIndex) : null
@@ -31,16 +31,7 @@ Rectangle {
         height: root.height - 6
         radius: 7.5
         color: Theme.segmentActive
-        border.color: Theme.edge
-        border.width: 1
         visible: root.activeIndex >= 0 && !!targetItem
-
-        Rectangle {
-            x: 8; y: 1
-            width: Math.max(0, parent.width - 16)
-            height: 1
-            color: Theme.sheen
-        }
 
         Behavior on x {
             NumberAnimation {
