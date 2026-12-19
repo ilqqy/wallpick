@@ -12,7 +12,7 @@ Rectangle {
     readonly property int activeIndex: {
         for (let i = 0; i < model.length; ++i)
             if (model[i].key === currentKey) return i
-        return 0
+        return -1
     }
 
     implicitHeight: 32
@@ -24,7 +24,7 @@ Rectangle {
     // Sliding glass pill behind the active segment.
     Rectangle {
         id: indicator
-        readonly property Item targetItem: segments.count > root.activeIndex ? segments.itemAt(root.activeIndex) : null
+        readonly property Item targetItem: root.activeIndex >= 0 && segments.count > root.activeIndex ? segments.itemAt(root.activeIndex) : null
         x: targetItem ? row.x + targetItem.x : 3
         y: 3
         width: targetItem ? targetItem.width : 0
@@ -33,7 +33,7 @@ Rectangle {
         color: Theme.segmentActive
         border.color: Theme.edge
         border.width: 1
-        visible: !!targetItem
+        visible: root.activeIndex >= 0 && !!targetItem
 
         Rectangle {
             x: 8; y: 1

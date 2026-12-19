@@ -25,6 +25,9 @@ PanelWindow {
     property string previewError: ""
     readonly property bool previewReady: heroImage.status === Image.Ready && displayUrl === selectedUrl && !!selectedUrl
     property string fetchMode: "randomanime"
+    property bool sourceMenuOpen: false
+    readonly property var libraryTabs: AppConfig.sourceInfo.filter(source => !source.command)
+    readonly property var searchSources: AppConfig.sourceInfo.filter(source => !!source.command)
     readonly property string fetchSourceKey: sourceForCommand(fetchMode) || "anime"
     readonly property string fetchSourceName: commandLabel(fetchMode) || "Anime"
     // The gallery shows search results instead of a folder until a source
@@ -137,12 +140,24 @@ PanelWindow {
     function chooseSource(key, viaKeyboard) {
         if (!AppConfig.sourceInfo.some(info => info.key === key))
             return
+        sourceMenuOpen = false
         leaveResults()
         sourceKey = key
         const info = AppConfig.sourceInfo.find(source => source.key === key)
         if (info.command) fetchMode = info.command
         gallery.pointerFocus = !viaKeyboard
         gallery.forceActiveFocus()
+    }
+    function selectSearchSource(command) {
+        const info = AppConfig.sourceInfo.find(source => source.command === command)
+        if (!info) return
+        sourceMenuOpen = false
+        fetchMode = command
+        if (showingResults) {
+            search()
+        } else {
+            query.forceActiveFocus()
+        }
     }
     function closeResults(viaKeyboard) { chooseSource(sourceBeforeResults, viaKeyboard) }
     function selectIndex(index) { gallery.goTo(index) }
@@ -263,8 +278,11 @@ PanelWindow {
 
     onOpenedChanged: {
         if (opened) {
+            sourceMenuOpen = false
             if (service) service.refresh()
             Qt.callLater(() => keyScope.forceActiveFocus())
+        } else {
+            sourceMenuOpen = false
         }
     }
     onSelectedUrlChanged: {
@@ -332,7 +350,10 @@ PanelWindow {
         id: keyScope
         anchors.fill: parent
         focus: true
-        Keys.onEscapePressed: window.requestClose()
+        Keys.onEscapePressed: {
+            if (window.sourceMenuOpen) window.sourceMenuOpen = false
+            else window.requestClose()
+        }
         Keys.onLeftPressed: event => { if (!query.activeFocus) gallery.goTo(gallery.activeIndex - 1); else event.accepted = false }
         Keys.onRightPressed: event => { if (!query.activeFocus) gallery.goTo(gallery.activeIndex + 1); else event.accepted = false }
         Keys.onReturnPressed: event => { if (!query.activeFocus) window.apply(); else event.accepted = false }
@@ -349,7 +370,7 @@ PanelWindow {
             anchors.fill: parent
             anchors.margins: 16
 
-            // Compact macOS top bar: segmented source switcher + subtle close button.
+            // Compact macOS top bar: centered 2-tab library switcher + close button.
             Item {
                 id: topBar
                 anchors.left: parent.left
@@ -359,13 +380,12 @@ PanelWindow {
 
                 SegmentedControl {
                     id: sourceTabs
-                    anchors.left: parent.left
-                    anchors.right: closeButton.left
-                    anchors.rightMargin: 10
+                    anchors.horizontalCenter: parent.horizontalCenter
                     anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(228, parent.width - 80)
                     height: 32
-                    model: AppConfig.sourceInfo
-                    currentKey: window.sourceKey
+                    model: window.libraryTabs
+                    currentKey: window.showingResults ? "" : window.sourceKey
                     onActivated: (key, viaKeyboard) => window.chooseSource(key, viaKeyboard)
                 }
 
@@ -670,7 +690,7 @@ PanelWindow {
                     height: 36
                     radius: 10
                     color: query.activeFocus ? Theme.fieldFocus : Theme.field
-                    border.color: query.activeFocus ? Theme.focusEdge : Theme.border
+                    border.color: query.activeFocus || window.sourceMenuOpen ? Theme.focusEdge : Theme.border
                     border.width: 1
                     Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast } }
                     Behavior on border.color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast } }
@@ -678,14 +698,82 @@ PanelWindow {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.IBeamCursor
-                        onPressed: query.forceActiveFocus()
+                        onPressed: {
+                            window.sourceMenuOpen = false
+                            query.forceActiveFocus()
+                        }
+                    }
+
+                    // Inline macOS pop-up source picker inside the search bar.
+                    FocusScope {
+                        id: sourcePicker
+                        property bool pointerFocus: false
+                        readonly property bool focusVisible: activeFocus && !pointerFocus
+                        anchors.left: parent.left
+                        anchors.leftMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: pickerRow.implicitWidth + 18
+                        height: 28
+                        activeFocusOnTab: true
+                        Accessible.role: Accessible.ComboBox
+                        Accessible.name: "Search source: " + window.fetchSourceName
+                        Accessible.onPressAction: window.sourceMenuOpen = !window.sourceMenuOpen
+                        onActiveFocusChanged: if (!activeFocus) pointerFocus = false
+                        Keys.onReturnPressed: event => { window.sourceMenuOpen = !window.sourceMenuOpen; event.accepted = true }
+                        Keys.onEnterPressed: event => { window.sourceMenuOpen = !window.sourceMenuOpen; event.accepted = true }
+                        Keys.onSpacePressed: event => { window.sourceMenuOpen = !window.sourceMenuOpen; event.accepted = true }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: 7
+                            color: pickerArea.pressed ? Theme.panelPressed
+                                 : (pickerArea.containsMouse || window.sourceMenuOpen) ? Theme.panelRaised
+                                 : Theme.panel
+                            border.color: sourcePicker.focusVisible || window.sourceMenuOpen ? Theme.focusEdge : Theme.border
+                            border.width: sourcePicker.focusVisible ? Theme.focusWidth : 1
+                            Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast } }
+                        }
+
+                        Row {
+                            id: pickerRow
+                            anchors.centerIn: parent
+                            spacing: 5
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: window.fetchSourceName
+                                color: Theme.foreground
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 12
+                                font.weight: Font.Medium
+                                renderType: Text.NativeRendering
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "▾"
+                                color: Theme.muted
+                                font.family: Theme.fontFamily
+                                font.pixelSize: 10
+                            }
+                        }
+
+                        MouseArea {
+                            id: pickerArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                sourcePicker.pointerFocus = true
+                                sourcePicker.forceActiveFocus()
+                                window.sourceMenuOpen = !window.sourceMenuOpen
+                            }
+                        }
                     }
 
                     // Minimal macOS-style magnifying glass glyph.
                     Item {
                         id: searchIcon
-                        anchors.left: parent.left
-                        anchors.leftMargin: 12
+                        anchors.left: sourcePicker.right
+                        anchors.leftMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
                         width: 14; height: 14
                         opacity: query.activeFocus ? 0.9 : 0.55
@@ -711,7 +799,7 @@ PanelWindow {
                             right: clearButton.visible ? clearButton.left : searchButton.left
                             top: parent.top
                             bottom: parent.bottom
-                            leftMargin: 9
+                            leftMargin: 8
                             rightMargin: 8
                         }
                         verticalAlignment: TextInput.AlignVCenter
@@ -733,7 +821,7 @@ PanelWindow {
                         anchors.fill: query
                         verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
-                        text: "Search " + window.fetchSourceName + (["randomwall", "randomworkshop"].includes(window.fetchMode) ? "…" : " tags…")
+                        text: ["randomwall", "randomworkshop"].includes(window.fetchMode) ? "Search wallpapers…" : "Search tags…"
                         color: Theme.dim
                         font.family: Theme.fontFamily
                         font.pixelSize: 13
@@ -867,6 +955,114 @@ PanelWindow {
                     enabled: !service.busy && (window.selectedRemote || (!!window.selectedPath && window.previewReady))
                     reducedMotion: AppConfig.reducedMotion
                     onClicked: window.apply()
+                }
+            }
+
+            // Dismiss backdrop when the source menu popover is open.
+            MouseArea {
+                anchors.fill: parent
+                z: 40
+                visible: window.sourceMenuOpen
+                onPressed: window.sourceMenuOpen = false
+            }
+
+            // macOS-style frosted popover opening above the source picker pill.
+            Rectangle {
+                id: sourcePopover
+                z: 50
+                anchors.left: bottom.left
+                anchors.bottom: bottom.top
+                anchors.bottomMargin: 6
+                width: 248
+                height: menuColumn.implicitHeight + 10
+                radius: 12
+                color: Theme.popover
+                border.color: Theme.edge
+                border.width: 1
+                visible: opacity > 0
+                opacity: window.sourceMenuOpen ? 1 : 0
+                scale: window.sourceMenuOpen ? 1 : 0.96
+                transformOrigin: Item.BottomLeft
+                Behavior on opacity { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast; easing.type: Easing.OutCubic } }
+                Behavior on scale { NumberAnimation { duration: AppConfig.reducedMotion ? 0 : Theme.fast; easing.type: Easing.OutCubic } }
+
+                Rectangle {
+                    x: 12; y: 1
+                    width: parent.width - 24; height: 1
+                    color: Theme.sheen
+                }
+
+                Column {
+                    id: menuColumn
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 5
+                    spacing: 2
+
+                    Repeater {
+                        model: window.searchSources
+                        delegate: Rectangle {
+                            id: menuItem
+                            readonly property bool active: modelData.command === window.fetchMode
+                            width: menuColumn.width
+                            height: 40
+                            radius: 8
+                            color: itemArea.containsMouse ? Theme.panelRaised
+                                 : active ? Theme.panel : "transparent"
+                            Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : 100 } }
+
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                spacing: 8
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 12
+                                    text: menuItem.active ? "✓" : ""
+                                    color: Theme.primaryAccent
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: 12
+                                    font.weight: Font.Bold
+                                }
+
+                                Column {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width - 20
+                                    spacing: 1
+                                    Text {
+                                        width: parent.width
+                                        elide: Text.ElideRight
+                                        text: modelData.label
+                                        color: Theme.foreground
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: 12
+                                        font.weight: menuItem.active ? Font.DemiBold : Font.Medium
+                                        renderType: Text.NativeRendering
+                                    }
+                                    Text {
+                                        width: parent.width
+                                        elide: Text.ElideRight
+                                        text: modelData.hint
+                                        color: Theme.muted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: 10
+                                        renderType: Text.NativeRendering
+                                    }
+                                }
+                            }
+
+                            MouseArea {
+                                id: itemArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: window.selectSearchSource(modelData.command)
+                            }
+                        }
+                    }
                 }
             }
         }

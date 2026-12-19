@@ -92,7 +92,7 @@ Singleton {
     readonly property color stage: "transparent"
     readonly property color fade: alpha(surfaceBase, 0.88)
     readonly property color cardBase: tone(0.08, 0.96)
-    readonly property color popover: alpha(surfaceBase, 0.94)
+    readonly property color popover: alpha(surfaceBase, 0.97)
     readonly property color pill: alpha(Qt.rgba(0.06, 0.07, 0.09, 1), 0.72)
     readonly property color pillHover: alpha(Qt.rgba(0.12, 0.14, 0.18, 1), 0.82)
     readonly property color scrim: alpha(Qt.rgba(0, 0, 0, 1), 0.62)
