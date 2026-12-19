@@ -46,7 +46,7 @@ PanelWindow {
     readonly property string busyLabel: busyOperation === "" ? ""
         : busyOperation === "Apply" ? "Applying wallpaper…"
         : service.operationSource === "workshop" && busyOperation.endsWith("Result")
-            ? "Getting the video from Steam Workshop…"
+            ? "Downloading from Steam Workshop…"
         : busyOperation === "ApplyResult" ? "Downloading and applying…"
         : busyOperation === "Favorite" ? "Saving to favorites…"
         : busyOperation === "FavoriteResult" ? "Downloading to favorites…"
@@ -105,7 +105,7 @@ PanelWindow {
     function resultItems(results, source) {
         const saved = {}
         for (const item of sourceItems(source))
-            saved[item.name.replace(/\.[^.]*$/, "")] = item
+            if (!item.remote) saved[item.name.replace(/\.[^.]*$/, "")] = item
         return results.map(result => {
             const local = saved[result.stem]
             return local ? Object.assign({}, result, { remote: false, path: local.path, preview: local.url, applied: local.applied })

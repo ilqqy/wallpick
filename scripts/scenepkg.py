@@ -36,6 +36,9 @@ FLAG_GIF, FLAG_VIDEO = 4, 32
 BCN = {TEX_DXT1: 1, TEX_DXT3: 2, TEX_DXT5: 3}
 # The background is a landscape picture; square atlases and masks are not.
 MIN_RATIO = 1.2
+SKIP_PATH_PARTS = ("masks", "particle", "particles", "effects", "overlays")
+DEPRIORITIZED_PATH_PARTS = ("workshop",)
+MAX_TRANSPARENT_RATIO = 0.35
 
 
 class SceneError(Exception):
@@ -160,16 +163,37 @@ def decode_tex(reader: Reader, header: dict) -> Image.Image:
     return image.crop((0, 0, *crop)) if crop != (width, height) else image
 
 
-def textures(folder: Path) -> list[tuple[bytes, int, int]]:
-    """(data, start, end) of every .tex texture, packed or loose."""
+def path_priority(name: str) -> int | None:
+    """None to skip obvious masks/effects; 0 for direct scene textures, 1 for
+    embedded third-party workshop assets."""
+    parts = [part.lower() for part in Path(name.replace("\\", "/")).parts[:-1]]
+    if any(part in SKIP_PATH_PARTS for part in parts):
+        return None
+    return 1 if any(part in DEPRIORITIZED_PATH_PARTS for part in parts) else 0
+
+
+def transparent_ratio(image: Image.Image) -> float:
+    if image.mode not in ("RGBA", "LA", "PA"):
+        return 0.0
+    total = image.width * image.height
+    if total <= 0:
+        return 1.0
+    return sum(image.getchannel("A").histogram()[:16]) / total
+
+
+def textures(folder: Path) -> tuple[list[tuple[str, bytes, int, int]], list]:
+    """(name, data, start, end) of every .tex texture, packed or loose, plus
+    any open mmaps for the caller to close."""
     found = []
+    mmaps = []
     package = folder / "scene.pkg"
     if package.is_file() and package.stat().st_size:
         # Mapped rather than read: packages run to hundreds of megabytes and
         # only the chosen texture is needed.
         with package.open("rb") as file:
             data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
-        found += [(data, start, end) for name, (start, end) in pkg_entries(data).items()
+        mmaps.append(data)
+        found += [(name, data, start, end) for name, (start, end) in pkg_entries(data).items()
                   if name.lower().endswith(".tex")]
     materials = folder / "materials"
     if not found and materials.is_dir():
@@ -177,24 +201,40 @@ def textures(folder: Path) -> list[tuple[bytes, int, int]]:
             resolved = path.resolve()
             if resolved.is_file() and resolved.is_relative_to(folder.resolve()):
                 data = resolved.read_bytes()
-                found.append((data, 0, len(data)))
-    return found
+                found.append((str(resolved.relative_to(folder.resolve())), data, 0, len(data)))
+    return found, mmaps
 
 
 def main_picture(folder: Path) -> Image.Image:
     """The scene's largest landscape picture, which is its background."""
-    candidates = []
-    for data, start, end in textures(folder):
-        reader = Reader(data, start, end)
-        try:
-            header = tex_header(reader)
-        except SceneError:
-            continue
-        if usable(header):
-            candidates.append((header["size"][0] * header["size"][1], header, reader))
-    for _, header, reader in sorted(candidates, key=lambda candidate: candidate[0], reverse=True):
-        try:
-            return decode_tex(reader, header)
-        except SceneError:
-            continue
-    raise SceneError("This scene has no full-size picture")
+    found, mmaps = textures(folder)
+    try:
+        candidates = []
+        for name, data, start, end in found:
+            priority = path_priority(name)
+            if priority is None:
+                continue
+            reader = Reader(data, start, end)
+            try:
+                header = tex_header(reader)
+            except SceneError:
+                continue
+            if usable(header):
+                area = header["size"][0] * header["size"][1]
+                candidates.append((priority, -area, header, reader))
+        fallback = None
+        for _, _, header, reader in sorted(candidates, key=lambda candidate: (candidate[0], candidate[1])):
+            try:
+                image = decode_tex(reader, header)
+            except SceneError:
+                continue
+            if transparent_ratio(image) <= MAX_TRANSPARENT_RATIO:
+                return image
+            if fallback is None:
+                fallback = image
+        if fallback is not None:
+            return fallback
+        raise SceneError("This scene has no full-size picture")
+    finally:
+        for mapping in mmaps:
+            mapping.close()

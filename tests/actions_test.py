@@ -42,7 +42,9 @@ class ActionsTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         actions.tag_lookup.cache_clear()
+        actions.danbooru_alias_lookup.cache_clear()
         self.addCleanup(actions.tag_lookup.cache_clear)
+        self.addCleanup(actions.danbooru_alias_lookup.cache_clear)
 
     def image(self, path: Path, size=(150, 120), image_format="PNG") -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -434,7 +436,7 @@ class ActionsTest(unittest.TestCase):
     def test_multi_word_query_is_one_tag_not_two(self):
         # Konachan's real answers: "kaisen" alone would favour the artist kaisen_chuui.
         tags = {
-            "jujutsu_kaisen": [{"name": "jujutsu_kaisen", "count": 15, "type": 3}],
+            "%2Ajujutsu%2Akaisen%2A": [{"name": "jujutsu_kaisen", "count": 15, "type": 3}],
             "kaisen": [{"name": "kaisen_chuui", "count": 21, "type": 1},
                        {"name": "jujutsu_kaisen", "count": 15, "type": 3}],
         }
@@ -449,6 +451,35 @@ class ActionsTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(actions.resolve_tags("konachan.net", ["kaisen"]), ["jujutsu_kaisen"])
 
+    def test_punctuated_and_mixed_case_phrases_resolve_as_one_tag(self):
+        tags = {
+            "%2Asteins%2Agate%2A": [{"name": "steins;gate", "count": 402, "type": 3},
+                                    {"name": "steins;gate_zero", "count": 14, "type": 3}],
+            "%2Afate%2Agrand%2Aorder%2A": [{"name": "fate/grand_order", "count": 7279, "type": 3},
+                                           {"name": "fate_grand_order", "count": 2, "type": 3}],
+            "%2Are%2Azero%2A": [{"name": "re:zero_kara_hajimeru_isekai_seikatsu", "count": 1140, "type": 3},
+                                {"name": "rem_(re:zero)", "count": 823, "type": 4},
+                                {"name": "re_zero_kara_hajimeru_isekai_seikatsu", "count": 5, "type": 3}],
+            "%2Ahonkai%2Astar%2Arail%2A": [{"name": "honkai:_star_rail", "count": 2094, "type": 3}],
+            "%2Agirls%2Afrontline%2A": [{"name": "girls'_frontline", "count": 82406, "type": 3}],
+            "%2Ak%2Aon%2A": [{"name": "kantai_collection", "count": 8363, "type": 3},
+                             {"name": "k-on!", "count": 2756, "type": 3}],
+            "%2Ablue%2Aeyes%2A": [{"name": f"unrelated_{i}", "count": 1000 - i, "type": 0}
+                                  for i in range(actions.TAG_LOOKUP_LIMIT)],
+            "blue_eyes": [{"name": "blue_eyes", "count": 500, "type": 0}],
+        }
+        with patch.object(actions, "fetch_json",
+                          side_effect=lambda url: tags.get(url.rsplit("name=", 1)[1], []) if "name=" in url else []):
+            self.assertEqual(actions.resolve_tags("konachan.net", ["steins", "gate"]), ["steins;gate"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["Steins", "Gate"]), ["steins;gate"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["fate", "grand", "order"]), ["fate/grand_order"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["re", "zero"]),
+                             ["re:zero_kara_hajimeru_isekai_seikatsu"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["honkai", "star", "rail"]), ["honkai:_star_rail"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["girls", "frontline"]), ["girls'_frontline"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["k", "on"]), ["k-on!"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["blue", "eyes"]), ["blue_eyes"])
+
     def test_words_must_start_tag_parts(self):
         tags = {
             "emilia": [{"name": "remilia_scarlet", "count": 2081, "type": 4},
@@ -458,7 +489,8 @@ class ActionsTest(unittest.TestCase):
             "forest": [{"name": "forest", "count": 5000, "type": 0}],
             "gojo_satoru": [], "%2Agojo%2Asatoru%2A": [{"name": "gojou_satoru", "count": 40, "type": 4}],
         }
-        with patch.object(actions, "fetch_json", side_effect=lambda url: tags.get(url.rsplit("name=", 1)[1], [])):
+        with patch.object(actions, "fetch_json",
+                          side_effect=lambda url: tags.get(url.rsplit("name=", 1)[1], []) if "name=" in url else []):
             self.assertEqual(actions.resolve_tags("konachan.net", ["emilia", "-chibi"]), ["emilia_(re:zero)", "-chibi"])
             self.assertEqual(actions.resolve_tags("konachan.net", ["dark", "forest"]), ["dark", "forest"])
             self.assertEqual(actions.resolve_tags("konachan.net", ["gojo", "satoru"]), ["gojou_satoru"])
@@ -652,7 +684,7 @@ class ActionsTest(unittest.TestCase):
     def test_workshop_without_words_lists_the_most_popular(self):
         with patch.object(actions, "fetch_text", return_value=self.browse_page([], total_pages=1)) as fetch:
             found = actions.search("workshop", [], 1)
-        self.assertIn("browsesort=trend&days=-1", fetch.call_args.args[0])
+        self.assertIn("browsesort=toprated&days=-1", fetch.call_args.args[0])
         self.assertNotIn("searchtext", fetch.call_args.args[0])
         self.assertFalse(found["more"])
 
@@ -945,6 +977,126 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(still.name, "workshop_92.jpg")
         self.assertEqual(actions.validate_image(still), ("jpg", (320, 180)))
         self.assertEqual(sorted(path.name for path in still.parent.iterdir()), ["workshop_92.jpg"])
+
+    def test_whole_word_and_context_disambiguation_and_safe_fuzzy(self):
+        def fake_json(url):
+            if "tag_aliases.json" in url:
+                return []
+            if "konachan.net" in url:
+                q = url.rsplit("name=", 1)[1]
+                return {
+                    "rem": [{"name": "remilia_scarlet", "count": 2081, "type": 4},
+                            {"name": "rem_(re:zero)", "count": 823, "type": 4}],
+                    "bleach": [{"name": "bleach", "count": 900, "type": 3}],
+                    "ichigo": [{"name": "ichigo_(darling_in_the_franxx)", "count": 223, "type": 4},
+                               {"name": "kurosaki_ichigo", "count": 216, "type": 4}],
+                    "leveling": [],
+                    "%2Al%2Ae%2Av%2Ae%2Al%2Ai%2An%2Ag%2A": [{"name": "atled_everlasting_song", "count": 50, "type": 3}],
+                    "guren": [{"name": "gurenka", "count": 54, "type": 3}],
+                    "lagan": [{"name": "tengen_toppa_gurren_lagann", "count": 495, "type": 3}],
+                }.get(q, [])
+            if "danbooru" in url:
+                if "yoko" in url:
+                    return [{"name": "yokozuwari", "post_count": 27126, "category": 0},
+                            {"name": "yoko_littner", "post_count": 5512, "category": 4}]
+            return []
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json):
+            self.assertEqual(actions.resolve_tags("konachan.net", ["rem"]), ["rem_(re:zero)"])
+            self.assertEqual(actions.resolve_tags("danbooru.donmai.us", ["yoko"]), ["yoko_littner"])
+            self.assertEqual(actions.resolve_tags("konachan.net", ["bleach", "ichigo"]), ["bleach", "kurosaki_ichigo"])
+            # Scattered letter matches must not hijack unknown words.
+            self.assertEqual(actions.resolve_tags("konachan.net", ["leveling"]), ["leveling"])
+            # Typo in one word of a multi-word title recovers the single tag.
+            self.assertEqual(actions.resolve_tags("konachan.net", ["guren", "lagan"]), ["tengen_toppa_gurren_lagann"])
+
+    def test_english_anime_title_resolves_via_danbooru_alias(self):
+        def fake_json(url):
+            if "tag_aliases.json" in url and "attack_on_titan" in url:
+                return [{"antecedent_name": "attack_on_titan", "consequent_name": "shingeki_no_kyojin"}]
+            if "konachan.net" in url and "name=shingeki_no_kyojin" in url:
+                return [{"name": "shingeki_no_kyojin", "count": 400, "type": 3}]
+            if "danbooru" in url and "tags.json" in url and "shingeki_no_kyojin" in url:
+                return [{"name": "shingeki_no_kyojin", "post_count": 15857, "category": 3}]
+            return []
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json):
+            self.assertEqual(actions.resolve_tags("konachan.net", ["attack", "on", "titan"]), ["shingeki_no_kyojin"])
+            self.assertEqual(actions.resolve_tags("danbooru.donmai.us", ["attack", "on", "titan"]), ["shingeki_no_kyojin"])
+
+    def test_search_filters_crossovers_and_deduplicates_md5_across_boards(self):
+        shared_md5 = "a" * 32
+        konachan = [self.konachan_post(1, md5=shared_md5, tags="tengen_toppa_gurren_lagann yoko_littner"),
+                    self.konachan_post(2, md5="b" * 32, tags="tengen_toppa_gurren_lagann crossover")]
+        yandere = [self.konachan_post(3, site="files.yande.re", md5=shared_md5, tags="tengen_toppa_gurren_lagann")]
+        danbooru = [
+            self.danbooru_post(10, md5="c" * 32, tags="tengen_toppa_gurren_lagann",
+                               tag_string_copyright="marvel spider-man tengen_toppa_gurren_lagann"),
+            self.danbooru_post(11, md5="d" * 32, tags="tengen_toppa_gurren_lagann comic",
+                               tag_string_copyright="tengen_toppa_gurren_lagann"),
+            self.danbooru_post(12, md5="e" * 32, tags="tengen_toppa_gurren_lagann",
+                               tag_string_copyright="tengen_toppa_gurren_lagann tengen_toppa_gurren_lagann:_lagann-hen"),
+        ]
+
+        def fake_json(url):
+            if "tag" in url.split("?")[0]:
+                return []
+            if "konachan.net" in url:
+                return konachan
+            if "yande.re" in url:
+                return yandere
+            return danbooru
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json), \
+             patch.object(actions, "cache_previews", return_value=set()):
+            found = actions.search("anime", ["tengen_toppa_gurren_lagann"])
+        keys = [item["key"] for item in found["results"]]
+        self.assertEqual(keys, ["anime:konachan_1", "anime:danbooru_12"])
+        self.assertTrue(all("_md5" not in item for item in found["results"]))
+
+    def test_random_workshop_retries_unusable_scenes_but_not_login_errors(self):
+        attempts = []
+
+        def fake_still(identifier):
+            attempts.append(identifier)
+            if len(attempts) == 1:
+                raise actions.UnusableWorkshopItemError("This scene has no full-size picture")
+            return Path(f"/w/workshop_{identifier}.jpg")
+
+        with patch.object(actions, "workshop_page", side_effect=[([{"id": "1"}, {"id": "2"}], 3), ([], 3)]), \
+             patch.object(actions, "workshop_still", side_effect=fake_still), \
+             patch.object(actions, "apply", side_effect=lambda p: {"path": str(p)}):
+            result = actions.random_wallpaper("randomworkshop", ["gurren"])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(result["source"], "workshop")
+
+        # Auth/login NoticeError must fail immediately without retrying.
+        attempts.clear()
+        def auth_fail(identifier):
+            attempts.append(identifier)
+            raise actions.NoticeError("Steam sign-in has expired")
+
+        with patch.object(actions, "workshop_page", return_value=([{"id": "1"}, {"id": "2"}], 1)), \
+             patch.object(actions, "workshop_still", side_effect=auth_fail):
+            with self.assertRaisesRegex(actions.NoticeError, "expired"):
+                actions.random_wallpaper("randomworkshop", ["gurren"])
+        self.assertEqual(len(attempts), 1)
+
+    def test_scene_prefers_direct_opaque_background_over_masks_and_workshop_assets(self):
+        bg = self.jpeg_bytes((320, 180), (40, 180, 60))
+        asset = self.jpeg_bytes((640, 360), (200, 0, 0))
+        overlay = Image.new("RGBA", (640, 360), (0, 0, 0, 0))
+        folder = self.scene_folder(94, {
+            "materials/masks/mask.tex": self.tex((640, 360), asset, image_format=2),
+            "materials/workshop/12345/earth.tex": self.tex((640, 360), asset, image_format=2),
+            "materials/overlay.tex": self.tex((640, 360), overlay.tobytes()),
+            "materials/background.tex": self.tex((320, 180), bg, image_format=2),
+        })
+        picture = scenepkg.main_picture(folder)
+        self.assertEqual(picture.size, (320, 180))
+        red, green, blue = picture.convert("RGB").getpixel((10, 10))
+        self.assertGreater(green, 150)
+        self.assertLess(red + blue, 140)
 
 
 if __name__ == "__main__":

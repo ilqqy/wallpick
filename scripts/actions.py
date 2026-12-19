@@ -8,6 +8,7 @@ network, image validation, and wallpaper changes cannot block the QML thread.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from difflib import SequenceMatcher
 import fcntl
 from functools import lru_cache
 from itertools import chain, zip_longest
@@ -36,6 +37,9 @@ MAX_IMAGE_PIXELS = 80_000_000
 IMAGE_EXTENSION = {"PNG": "png", "JPEG": "jpg"}
 MANAGED_MARKERS = ("wallpaper.png", "wallpaper.jpg", "wallpaper.jpeg")
 SEARCH_LIMIT = 24
+DANBOORU_SEARCH_LIMIT = 60
+NOISE_TAGS = frozenset({"crossover", "comic", "4koma", "webcomic", "parody", "meme"})
+WORKSHOP_RANDOM_ATTEMPTS = 5
 DANBOORU = "danbooru.donmai.us"
 # Image boards a search can draw from. "files" is the host family that serves
 # their images; "prefix" names saved results, so a result that was already
@@ -73,6 +77,7 @@ STEAM_LOGIN_HINT = "run “wallpick steam-login” in a terminal"
 LANDSCAPE_RATIO = 1.3
 # Consecutive words are tried as one tag first ("jujutsu kaisen"), up to this many.
 MAX_PHRASE_WORDS = 3
+TAG_LOOKUP_LIMIT = 100
 # order:score uses one of the two tags an anonymous search may have.
 DANBOORU_FREE_TAGS = 1
 
@@ -84,6 +89,10 @@ class ActionError(Exception):
 class NoticeError(ActionError):
     """A failure only the user can fix (such as signing in to Steam). The UI
     shows its message as is; the command exits with status 3."""
+
+
+class UnusableWorkshopItemError(NoticeError):
+    """A Workshop item has no full-size landscape picture to extract."""
 
 
 def run_process(argv: list[str], timeout: int, *, capture: bool = True) -> subprocess.CompletedProcess:
@@ -410,10 +419,10 @@ def tag_lookup(site: str, pattern: str) -> tuple[tuple[str, int, bool], ...]:
     danbooru = BOORUS[site]["kind"] == "danbooru"
     if danbooru:
         # Brackets are percent-encoded so curl does not treat them as a glob.
-        url = (f"https://{site}/tags.json?limit=100&only=name,post_count,category&search%5Border%5D=count"
+        url = (f"https://{site}/tags.json?limit={TAG_LOOKUP_LIMIT}&only=name,post_count,category&search%5Border%5D=count"
                f"&search%5Bname_or_alias_matches%5D={quote(pattern, safe='')}")
     else:
-        url = f"https://{site}/tag.json?limit=100&order=count&name={quote(pattern, safe='')}"
+        url = f"https://{site}/tag.json?limit={TAG_LOOKUP_LIMIT}&order=count&name={quote(pattern, safe='')}"
     data = fetch_json(url)
     if not isinstance(data, list):
         raise ActionError(f"{BOORUS[site]['label']} tag search returned invalid data")
@@ -423,46 +432,207 @@ def tag_lookup(site: str, pattern: str) -> tuple[tuple[str, int, bool], ...]:
                  and isinstance(entry.get(count), int) and entry[count] > 0)
 
 
+@lru_cache(maxsize=None)
+def danbooru_alias_lookup(pattern: str) -> tuple[tuple[str, str], ...]:
+    """Active Danbooru aliases matching antecedent pattern as (antecedent, consequent)."""
+    url = (f"https://{DANBOORU}/tag_aliases.json?limit=25&search%5Bstatus%5D=active"
+           f"&search%5Bantecedent_name_matches%5D={quote(pattern, safe='')}")
+    data = fetch_json(url)
+    if not isinstance(data, list):
+        return ()
+    return tuple((entry["antecedent_name"], entry["consequent_name"]) for entry in data
+                 if isinstance(entry, dict) and isinstance(entry.get("antecedent_name"), str)
+                 and isinstance(entry.get("consequent_name"), str))
+
+
 def contains_pattern(site: str, text: str) -> str:
     # Moebooru matches a plain name anywhere in a tag; Danbooru needs wildcards.
     return f"*{text}*" if BOORUS[site]["kind"] == "danbooru" else text
 
 
+def exact_word_shape(words: list[str]) -> re.Pattern:
+    # Each word matches a complete token boundary ("rem_(re:zero)", "yoko_littner")
+    # rather than a prefix of a longer word ("remilia_scarlet", "yokozuwari").
+    return re.compile(
+        r"(?:^|[^a-zA-Z0-9])"
+        + r"[^a-zA-Z0-9]+".join(re.escape(word) for word in words)
+        + r"(?:$|[^a-zA-Z0-9])"
+    )
+
+
 def word_shape(words: list[str]) -> re.Pattern:
-    # Each word must begin one of the tag's consecutive parts, so "emilia" is
-    # not "remilia_scarlet" and "dark forest" is not "dark_elven_forest_ranger".
-    return re.compile(r"(?:^|_|\()" + "_".join(re.escape(word) + "[^_]*" for word in words))
+    # Each word must begin one of the tag's consecutive parts, separated by
+    # underscores or punctuation ("steins;gate", "fate/stay_night", "k-on!"),
+    # so "emilia" is not "remilia_scarlet" and "dark forest" is not
+    # "dark_elven_forest_ranger".
+    return re.compile(
+        r"(?:^|[^a-zA-Z0-9])" + r"[^a-zA-Z0-9]+".join(re.escape(word) + r"[a-zA-Z0-9]*" for word in words)
+    )
 
 
-def best_tag(matches, exact: str, shape: re.Pattern | None) -> tuple[str, int] | None:
+def tag_tokens(name: str) -> list[str]:
+    return [token for token in re.split(r"[^a-z0-9]+", name.lower()) if token]
+
+
+def token_similar(word: str, token: str) -> bool:
+    if token.startswith(word):
+        return True
+    if len(word) < 3 or abs(len(word) - len(token)) > max(2, len(word) // 2):
+        return False
+    return SequenceMatcher(None, word, token).ratio() >= 0.78
+
+
+def fuzzy_match(word: str, name: str) -> bool:
+    """True when a typo/punctuation-free word genuinely resembles a tag or its tokens."""
+    clean = re.sub(r"[^a-z0-9]", "", word.lower())
+    if not clean:
+        return False
+    tokens = tag_tokens(name)
+    for token in tokens:
+        if token_similar(clean, token):
+            return True
+    # Joined consecutive tokens handle omitted punctuation ("rezero" -> "re:zero",
+    # "gurrenlagan" -> "gurren_lagann").
+    for start in range(len(tokens)):
+        joined = ""
+        for end in range(start, min(len(tokens), start + 3)):
+            joined += tokens[end]
+            if end > start and token_similar(clean, joined):
+                return True
+    return False
+
+
+def tag_covers_words(name: str, words: list[str]) -> bool:
+    """True when a multi-word tag's tokens cover all typed words in order
+    (allowing minor typos like "guren lagan" -> "tengen_toppa_gurren_lagann")."""
+    tokens = tag_tokens(name)
+    if len(tokens) < len(words):
+        return False
+    for start in range(len(tokens) - len(words) + 1):
+        if all(token_similar(word, tokens[start + offset]) for offset, word in enumerate(words)):
+            return True
+    return False
+
+
+def qualifier_affinity(name: str, context: list[str]) -> float:
+    """Boost or gently penalise a parenthetical qualifier like _(re:zero) or
+    _(darling_in_the_franxx) against other resolved tags in the same query."""
+    if not context:
+        return 1.0
+    match = re.search(r"_\(([^()]+)\)$", name)
+    if not match:
+        return 1.0
+    qual_tokens = set(tag_tokens(match.group(1)))
+    if not qual_tokens:
+        return 1.0
+    for other in context:
+        other_tokens = tag_tokens(other)
+        other_set = set(other_tokens)
+        acronym = "".join(token[0] for token in other_tokens)
+        if qual_tokens & other_set or (len(acronym) >= 3 and acronym in qual_tokens):
+            return 5.0
+    return 0.5
+
+
+def best_tag(matches, exact: str, shape: re.Pattern | None,
+             exact_shape: re.Pattern | None = None,
+             context: list[str] | None = None) -> tuple[str, int] | None:
     # Artist names are only taken when typed exactly: a search for "kaisen"
     # means Jujutsu Kaisen, not the artist kaisen_chuui.
     usable = [(name, count) for name, count, artist in matches
               if name == exact or (not artist and (shape is None or shape.search(name)))]
     if not usable:
         return None
-    return max(usable, key=lambda match: match[1] * (5 if match[0] == exact else 1))
+    def score(match: tuple[str, int]) -> float:
+        name, count = match
+        if name == exact:
+            weight = 50.0 if exact_shape else 5.0
+        elif exact_shape and exact_shape.search(name):
+            weight = 10.0
+        else:
+            weight = 1.0
+        return count * weight * qualifier_affinity(name, context or [])
+    return max(usable, key=score)
 
 
-def resolve_tag(site: str, word: str) -> tuple[str, int] | None:
+def resolve_tag(site: str, word: str, context: list[str] | None = None) -> tuple[str, int] | None:
     """The board's tag for one typed word, or None when nothing fits."""
-    found = best_tag(tag_lookup(site, contains_pattern(site, word)), word, word_shape([word]))
+    matches = tag_lookup(site, contains_pattern(site, word))
+    # Short words on Danbooru ("rem", "rei") can fill the 100-tag wildcard page
+    # with unrelated substrings ("trembling", "unworn_headwear"); also query
+    # exact and prefix-delimited forms when the page is full.
+    if BOORUS[site]["kind"] == "danbooru" and len(matches) >= TAG_LOOKUP_LIMIT:
+        matches = matches + tag_lookup(site, f"{word}_*") + tag_lookup(site, word)
+    found = best_tag(matches, word, word_shape([word]), exact_word_shape([word]), context)
     if not found and BOORUS[site]["kind"] == "moebooru":
-        # A letter-by-letter wildcard forgives typos ("rezero"). On Danbooru it
-        # matches almost any popular tag, so Danbooru borrows Konachan's
-        # answer instead.
-        found = best_tag(tag_lookup(site, "*" + "*".join(word) + "*"), word, None)
+        # A letter-by-letter wildcard forgives typos ("rezero"), but every
+        # candidate must still resemble the word rather than scattering its
+        # letters across an unrelated tag.
+        fuzzy = [entry for entry in tag_lookup(site, "*" + "*".join(word) + "*")
+                 if entry[0] == word or fuzzy_match(word, entry[0])]
+        found = best_tag(fuzzy, word, None, exact_word_shape([word]), context)
     return found
 
 
-def resolve_phrase(site: str, words: list[str]) -> tuple[str, int] | None:
-    """One tag spelled by consecutive words, such as "jujutsu kaisen" or "gojo satoru"."""
+def resolve_alias_phrase(site: str, words: list[str]) -> tuple[str, int] | None:
+    """Resolve English anime/game titles via Danbooru aliases (e.g. "attack on
+    titan" -> "shingeki_no_kyojin", "demon slayer" -> "kimetsu_no_yaiba") and
+    verify that the canonical tag exists on the target board."""
     joined = "_".join(words)
     shape = word_shape(words)
-    for pattern in (contains_pattern(site, joined), "*" + "*".join(words) + "*"):
-        found = best_tag(tag_lookup(site, pattern), joined, shape)
-        if found:
-            return found
+    exact_shape = exact_word_shape(words)
+    try:
+        aliases = danbooru_alias_lookup(joined)
+        if not aliases:
+            aliases = danbooru_alias_lookup("*" + "*".join(words) + "*")
+    except ActionError:
+        return None
+    consequents = []
+    for antecedent, consequent in aliases:
+        if antecedent == joined or exact_shape.search(antecedent) or shape.search(antecedent):
+            if consequent not in consequents:
+                consequents.append(consequent)
+    candidates = []
+    for consequent in consequents[:5]:
+        try:
+            lookup = tag_lookup(site, consequent)
+        except ActionError:
+            continue
+        for name, count, artist in lookup:
+            if name == consequent and not artist:
+                candidates.append((name, count))
+    return max(candidates, key=lambda item: item[1]) if candidates else None
+
+
+def resolve_phrase(site: str, words: list[str]) -> tuple[str, int] | None:
+    """One tag spelled by consecutive words, such as "jujutsu kaisen",
+    "gojo satoru", or "steins gate" (steins;gate)."""
+    joined = "_".join(words)
+    shape = word_shape(words)
+    exact_shape = exact_word_shape(words)
+    wildcard = tag_lookup(site, "*" + "*".join(words) + "*")
+    matches = wildcard
+    # Broad wildcards (e.g. "*k*on*") can fill the 100-tag API page with
+    # unrelated tags; also check the underscore-joined form in that case.
+    if len(wildcard) >= TAG_LOOKUP_LIMIT:
+        matches = wildcard + tag_lookup(site, contains_pattern(site, joined))
+    found = best_tag(matches, joined, shape, exact_shape)
+    if found and found[0] == joined:
+        return found
+    alias = resolve_alias_phrase(site, words)
+    if alias and (not found or alias[1] > found[1]):
+        return alias
+    if found:
+        return found
+    # Recover from typos in one word of a multi-word title ("guren lagan" ->
+    # "tengen_toppa_gurren_lagann"): if any word resolves to a multi-word tag
+    # whose tokens cover all words in order, use that single tag.
+    for word in words:
+        if len(word) < 4:
+            continue
+        candidate = resolve_tag(site, word)
+        if candidate and tag_covers_words(candidate[0], words):
+            return candidate
     return None
 
 
@@ -480,6 +650,8 @@ def resolve_counted(site: str, words: list[str]) -> list[tuple[str, int | None]]
         word = normalized[1:] if negative else normalized
         if not word:
             raise ActionError("A negative tag needs a name")
+        if plain_word(word):
+            word = word.lower()
         items.append((negative, word))
     # Danbooru has no forgiving fallback of its own; Konachan shares most of
     # its tag names and Danbooru resolves the remaining ones as aliases.
@@ -504,9 +676,10 @@ def resolve_counted(site: str, words: list[str]) -> list[tuple[str, int | None]]
         if end - index >= 2:
             index = end
             continue
+        context = [name for name, _ in tags if not name.startswith("-")]
         found = None
         if plain_word(word):
-            found = resolve_tag(site, word) or (fallback and resolve_tag(fallback, word))
+            found = resolve_tag(site, word, context) or (fallback and resolve_tag(fallback, word, context))
         name, count = found or (word, None)
         tags.append((("-" if negative else "") + name, count))
         index += 1
@@ -527,13 +700,19 @@ def konachan_query(site: str, rating: str, words: list[str], minimum: tuple[int,
     tags = f"order:{order}+rating:" + rating
     if rating == "questionable":
         tags += "+-loli+-child"
-    for tag in resolve_tags(site, words):
+    resolved = resolve_tags(site, words)
+    for tag in resolved:
         tags += "+" + quote(tag, safe="")
+    if order == "score" and words and not any(tag.lstrip("-") == "crossover" for tag in resolved):
+        tags += "+-crossover"
     tags += f"+width%3A%3E%3D{minimum[0]}+height%3A%3E%3D{minimum[1]}"
     return f"https://{site}/post.json?tags={tags}&limit={limit}" + (f"&page={page}" if page > 1 else "")
 
 
-DANBOORU_FIELDS = "id,image_width,image_height,file_ext,file_url,large_file_url,preview_file_url,tag_string,media_asset"
+DANBOORU_FIELDS = (
+    "id,md5,image_width,image_height,file_ext,file_url,large_file_url,"
+    "preview_file_url,tag_string,tag_string_copyright,media_asset"
+)
 
 
 def danbooru_query(rating: str, words: list[str], minimum: tuple[int, int],
@@ -642,7 +821,8 @@ def result_id(raw: object) -> str:
 
 
 def booru_result(site: str, source: str, raw_id: object, *, thumb: object, preview: object,
-                 full: object, width: object, height: object, extension: object = None) -> dict:
+                 full: object, width: object, height: object, extension: object = None,
+                 md5: object = None) -> dict:
     board = BOORUS[site]
     identifier = result_id(raw_id)
     if extension is not None and str(extension).lower() not in ("jpg", "jpeg", "png"):
@@ -653,7 +833,7 @@ def booru_result(site: str, source: str, raw_id: object, *, thumb: object, previ
         raise ActionError(f"{board['label']} post is not a landscape image")
     files = board["files"]
     stem = f"{board['prefix']}_{identifier}"
-    return {
+    result = {
         "id": identifier,
         "key": f"{source}:{stem}",
         "stem": stem,
@@ -665,6 +845,9 @@ def booru_result(site: str, source: str, raw_id: object, *, thumb: object, previ
         "width": width,
         "height": height,
     }
+    if isinstance(md5, str) and md5:
+        result["_md5"] = md5.lower()
+    return result
 
 
 def konachan_result(post: object, source: str, site: str) -> dict:
@@ -674,7 +857,8 @@ def konachan_result(post: object, source: str, site: str) -> dict:
     # The 300 px preview suits gallery cards; the 1500 px sample the hero.
     return booru_result(site, source, post.get("id"), thumb=post.get("preview_url"),
                         preview=post.get("sample_url"), full=post.get("file_url"),
-                        width=post.get("width"), height=post.get("height"), extension=post.get("file_ext"))
+                        width=post.get("width"), height=post.get("height"), extension=post.get("file_ext"),
+                        md5=post.get("md5"))
 
 
 def danbooru_result(post: object, source: str) -> dict:
@@ -691,12 +875,37 @@ def danbooru_result(post: object, source: str) -> dict:
             thumb = variant.get("url")
     return booru_result(DANBOORU, source, post.get("id"), thumb=thumb, preview=post.get("large_file_url"),
                         full=post.get("file_url"), width=post.get("image_width"),
-                        height=post.get("image_height"), extension=post.get("file_ext"))
+                        height=post.get("image_height"), extension=post.get("file_ext"),
+                        md5=post.get("md5"))
 
 
 def has_tags(post: object, tags: list[str]) -> bool:
     present = set(post.get("tag_string", "").split()) if isinstance(post, dict) else set()
     return all((tag[1:] not in present) if tag.startswith("-") else (tag in present) for tag in tags)
+
+
+def copyright_roots(raw: str) -> set[str]:
+    """Distinct franchise roots in a Danbooru tag_string_copyright value."""
+    copies = sorted((entry for entry in raw.split() if entry), key=len)
+    roots = []
+    for copy in copies:
+        base = copy.split("_(")[0].split(":")[0]
+        if not any(copy.startswith(root) or base == root for root in roots):
+            roots.append(base)
+    return set(roots)
+
+
+def is_clean_post(post: object, blocked_tags: frozenset[str], *, single_franchise: bool) -> bool:
+    if not isinstance(post, dict):
+        return True
+    raw_tags = post.get("tag_string") or post.get("tags") or ""
+    if isinstance(raw_tags, str) and blocked_tags and (set(raw_tags.split()) & blocked_tags):
+        return False
+    if single_franchise:
+        raw_copies = post.get("tag_string_copyright")
+        if isinstance(raw_copies, str) and len(copyright_roots(raw_copies)) > 1:
+            return False
+    return True
 
 
 def convert_posts(posts: list, convert) -> list[dict]:
@@ -713,21 +922,31 @@ def convert_posts(posts: list, convert) -> list[dict]:
 def booru_page(site: str, rating: str, source: str, words: list[str],
                minimum: tuple[int, int], page: int) -> tuple[list[dict], bool]:
     label = BOORUS[site]["label"]
+    danbooru = BOORUS[site]["kind"] == "danbooru"
+    limit = DANBOORU_SEARCH_LIMIT if danbooru else SEARCH_LIMIT
     try:
-        if BOORUS[site]["kind"] == "danbooru":
-            url, rest = danbooru_query(rating, words, minimum, limit=SEARCH_LIMIT, page=page)
+        if danbooru:
+            url, rest = danbooru_query(rating, words, minimum, limit=limit, page=page)
             convert = lambda post: danbooru_result(post, source)  # noqa: E731
         else:
             url, rest = konachan_query(site, rating, words, minimum, order="score",
-                                       limit=SEARCH_LIMIT, page=page), []
+                                       limit=limit, page=page), []
             convert = lambda post: konachan_result(post, source, site)  # noqa: E731
         posts = fetch_json(url)
     except ActionError as error:
         raise ActionError(f"{label}: {error}") from error
     if not isinstance(posts, list):
         raise ActionError(f"{label} search returned invalid data")
-    more = len(posts) >= SEARCH_LIMIT
-    return convert_posts([post for post in posts if has_tags(post, rest)], convert), more
+    more = len(posts) >= limit
+    matched = [post for post in posts if has_tags(post, rest)]
+    requested = {word.lstrip("-").lower() for word in words}
+    blocked = NOISE_TAGS - requested
+    has_positive = any(not word.startswith("-") for word in words)
+    single_franchise = danbooru and has_positive and "crossover" not in requested
+    clean = [post for post in matched if is_clean_post(post, blocked, single_franchise=single_franchise)]
+    # Only fall back to crossovers/comics when every post on the page was filtered out.
+    chosen = clean if clean else matched
+    return convert_posts(chosen, convert)[:SEARCH_LIMIT], more
 
 
 def wallhaven_result(post: object) -> dict:
@@ -765,9 +984,9 @@ def workshop_browse_url(words: list[str], page: int) -> str:
     params = [f"appid={workshop.APP_ID}", "section=readytouseitems",
               "requiredtags%5B%5D=Everyone",
               f"numperpage={WORKSHOP_PER_PAGE}", f"p={page}", "l=english"]
-    # Text search ranks by relevance; with no words, the all-time most popular.
+    # Text search ranks by relevance; with no words, the top-rated of all time.
     params += [f"searchtext={quote(query, safe='')}", "browsesort=textsearch"] if query \
-        else ["browsesort=trend", "days=-1"]
+        else ["browsesort=toprated", "days=-1"]
     return f"https://{WORKSHOP_HOST}/workshop/browse/?" + "&".join(params)
 
 
@@ -942,7 +1161,12 @@ def extract_frame(video: Path, stem: str) -> Path:
                 break
         else:
             raise ActionError("Could not read a frame from this video wallpaper")
-        validate_image(frame)
+        _, dimensions = validate_image(frame)
+        minimum = min_dimensions()
+        if dimensions[0] < minimum[0] or dimensions[1] < minimum[1] or dimensions[0] < dimensions[1]:
+            raise UnusableWorkshopItemError(
+                f"This video is only {dimensions[0]}×{dimensions[1]}; try another one"
+            )
         # A high-quality JPEG is a fraction of a 4K PNG's size.
         with tempfile.NamedTemporaryFile(prefix=".wallpick-", suffix=".part", dir=directory, delete=False) as output:
             temporary = Path(output.name)
@@ -967,10 +1191,10 @@ def scene_picture(folder: Path, stem: str) -> Path:
         picture = scenepkg.main_picture(folder)
     except (scenepkg.SceneError, OSError, ValueError) as error:
         print(f"wallpick: scene {folder.name}: {error}", file=sys.stderr)
-        raise NoticeError("This scene has no full-size picture to use; try another one") from error
+        raise UnusableWorkshopItemError("This scene has no full-size picture to use; try another one") from error
     minimum = min_dimensions()
     if picture.width < minimum[0] or picture.height < minimum[1]:
-        raise NoticeError(f"This scene's picture is only {picture.width}×{picture.height}; try another one")
+        raise UnusableWorkshopItemError(f"This scene's picture is only {picture.width}×{picture.height}; try another one")
     directory = backend.pictures_dir() / backend.FOLDERS["workshop"]
     directory.mkdir(parents=True, exist_ok=True)
     # Pictures with transparency keep it as PNG; the rest become JPEG.
@@ -1012,7 +1236,7 @@ def workshop_still(identifier: str) -> Path:
     try:
         info = workshop.read_project(folder)
         if not info:
-            raise NoticeError("This Workshop item is not a video or scene wallpaper")
+            raise UnusableWorkshopItemError("This Workshop item is not a video or scene wallpaper")
         if info["kind"] == "scene":
             return scene_picture(folder, stem)
         return extract_frame(info["video"], stem)
@@ -1024,14 +1248,27 @@ def workshop_still(identifier: str) -> Path:
 
 
 def random_workshop(words: list[str]) -> dict:
-    results, pages = workshop_page(words, 1)
+    first_results, pages = workshop_page(words, 1)
+    results = first_results
     page = secrets.randbelow(max(1, min(pages, WORKSHOP_RANDOM_PAGES))) + 1
     if page > 1:
-        results, _ = workshop_page(words, page)
+        page_results, _ = workshop_page(words, page)
+        if page_results:
+            results = page_results
     if not results:
         raise ActionError("No Steam Workshop wallpaper matched the query")
-    choice = results[secrets.randbelow(len(results))]
-    return {**apply(workshop_still(choice["id"])), "source": "workshop"}
+    candidates = list(results)
+    for index in range(len(candidates) - 1, 0, -1):
+        swap = secrets.randbelow(index + 1)
+        candidates[index], candidates[swap] = candidates[swap], candidates[index]
+    last_error = None
+    for choice in candidates[:WORKSHOP_RANDOM_ATTEMPTS]:
+        try:
+            return {**apply(workshop_still(choice["id"])), "source": "workshop"}
+        except UnusableWorkshopItemError as error:
+            last_error = error
+            continue
+    raise last_error or ActionError("No usable Steam Workshop wallpaper was found")
 
 
 def steam_login(arguments: list[str]) -> int:
@@ -1097,9 +1334,19 @@ def search(source: str, words: list[str], page: int = 1) -> dict:
             print(f"wallpick: {error}", file=sys.stderr)
     if not pages:
         raise errors[0]
-    # Alternate between boards so each one's best-rated posts lead the list.
-    mixed = [result for result in chain.from_iterable(zip_longest(*(results for results, _ in pages)))
-             if result is not None]
+    # Alternate between boards so each one's best-rated posts lead the list,
+    # dropping identical images that appear on more than one board.
+    mixed = []
+    seen_md5 = set()
+    for result in chain.from_iterable(zip_longest(*(results for results, _ in pages))):
+        if result is None:
+            continue
+        digest = result.pop("_md5", "")
+        if digest:
+            if digest in seen_md5:
+                continue
+            seen_md5.add(digest)
+        mixed.append(result)
     proxy_thumbnails(mixed)
     return {"source": source, "page": page, "more": any(more for _, more in pages), "results": mixed}
 
