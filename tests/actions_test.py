@@ -377,7 +377,9 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(dan["name"], "Danbooru #7")
         self.assertTrue(dan["url"].startswith("file://") and dan["url"].endswith("/danbooru_7-thumb.jpg"))
         self.assertTrue(any("/360x360/" in url for url in observed))
-        self.assertIn("/sample/", dan["preview"])
+        self.assertTrue(any("/sample/" in url for url in observed))
+        self.assertTrue(dan["preview"].startswith("file://") and dan["preview"].endswith("/danbooru_7-preview.jpg"))
+        self.assertFalse(dan["previewFetch"])
         self.assertIn("/original/", dan["full"])
         danbooru_url = next(url for url in observed if "danbooru.donmai.us/posts.json" in url)
         for part in ("order%3Ascore", "rating%3Ag", "ratio%3A%3E%3D1.3", "bleach"):
@@ -410,16 +412,21 @@ class ActionsTest(unittest.TestCase):
             first, second = found["results"]
             thumb = cache / "wallpick" / "previews" / "danbooru_7-thumb.jpg"
             self.assertEqual(first["url"], thumb.as_uri())
+            # fake_process only writes /360x360/, so /sample/ failed and falls back to on-demand previewFetch.
             self.assertTrue(first["previewFetch"])
             self.assertEqual(second["url"], "")
             self.assertTrue(first["preview"].startswith("https://cdn.donmai.us/sample/"))
-            self.assertEqual(len(downloads), 2)
-            # A second search reuses the cached thumbnail.
+            self.assertEqual(len(downloads), 4)
+            # A second search reuses the cached thumbnail (only 3 missing files requested).
             actions.search("anime", ["bleach"])
-            self.assertEqual(len(downloads), 3)
+            self.assertEqual(len(downloads), 7)
 
             preview = actions.fetch_preview("anime", "7", "https://cdn.donmai.us/360x360/" + f"{7:032x}.jpg")
             self.assertEqual(preview["url"], (cache / "wallpick" / "previews" / "danbooru_7-preview.jpg").as_uri())
+            # Once the hero preview is cached, search serves it directly with previewFetch=False.
+            cached_found = actions.search("anime", ["bleach"])
+            self.assertEqual(cached_found["results"][0]["preview"], preview["url"])
+            self.assertFalse(cached_found["results"][0]["previewFetch"])
             with self.assertRaises(actions.ActionError):
                 actions.fetch_preview("anime", "7", "https://evil.example/a.jpg")
             with self.assertRaisesRegex(actions.ActionError, "could not be downloaded"):

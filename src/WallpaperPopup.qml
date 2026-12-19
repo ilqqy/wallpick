@@ -256,7 +256,8 @@ PanelWindow {
         }
     }
     onSelectedUrlChanged: {
-        if (selectedRemote) {
+        // Cached local files (including pre-cached Danbooru previews) transition immediately.
+        if (selectedRemote && !selectedUrl.startsWith("file://")) {
             remotePreviewDelay.restart()
         } else {
             remotePreviewDelay.stop()
@@ -272,11 +273,28 @@ PanelWindow {
 
     Timer {
         id: remotePreviewDelay
-        interval: 160
+        interval: 60
         onTriggered: {
             window.transitionTo(window.selectedUrl)
             if (window.selectedNeedsFetch && !window.selectedUrl)
                 window.service.fetchPreview(window.selectedItem)
+        }
+    }
+
+    // Warm Qt's image cache for neighbouring remote previews (e.g. slow yande.re hosts).
+    Repeater {
+        model: window.opened && window.showingResults ? [1, 2, -1] : []
+        delegate: Image {
+            readonly property var neighbor: {
+                const idx = gallery.activeIndex + modelData
+                return idx >= 0 && idx < window.galleryItems.length ? window.galleryItems[idx] : null
+            }
+            visible: false
+            asynchronous: true
+            sourceSize.width: 1600
+            sourceSize.height: 900
+            source: neighbor && neighbor.remote && !neighbor.previewFetch && neighbor.preview
+                ? neighbor.preview : ""
         }
     }
 

@@ -57,6 +57,7 @@ BOORUS = {
                "landscape": True, "proxy": True},
 }
 PREVIEW_CACHE_KEEP = 600
+PREVIEW_PRECACHE_COUNT = 12
 MAX_PREVIEW_BYTES = 8 * 1024 * 1024
 # The boards each searchable source lists, with that board's rating filter.
 SEARCH_BOORUS = {
@@ -617,7 +618,7 @@ def resolve_phrase(site: str, words: list[str]) -> tuple[str, int] | None:
     if len(wildcard) >= TAG_LOOKUP_LIMIT:
         matches = wildcard + tag_lookup(site, contains_pattern(site, joined))
     found = best_tag(matches, joined, shape, exact_shape)
-    if found and found[0] == joined:
+    if found and (found[0] == joined or tag_tokens(found[0]) == words):
         return found
     alias = resolve_alias_phrase(site, words)
     if alias and (not found or alias[1] > found[1]):
@@ -1357,17 +1358,32 @@ def proxied(result: dict) -> bool:
 
 
 def proxy_thumbnails(results: list[dict]) -> None:
-    """Point proxied results' cards at local copies; their hero preview is
-    fetched on demand with the "preview" command."""
+    """Cache proxied results' thumbnails (and the leading hero previews) locally
+    in one parallel curl batch so browsing is instant; remaining hero previews
+    are fetched on demand with the "preview" command."""
     targets = [result for result in results if proxied(result)]
     if not targets:
         return
     directory = preview_cache_dir()
-    wanted = {directory / f"{result['stem']}-thumb.jpg": result["url"] for result in targets}
+    wanted = {}
+    thumb_paths = []
+    preview_paths = []
+    for index, result in enumerate(targets):
+        thumb_path = directory / f"{result['stem']}-thumb.jpg"
+        preview_path = directory / f"{result['stem']}-preview.jpg"
+        thumb_paths.append(thumb_path)
+        preview_paths.append(preview_path)
+        wanted[thumb_path] = result["url"]
+        if index < PREVIEW_PRECACHE_COUNT or (preview_path.is_file() and preview_path.stat().st_size):
+            wanted[preview_path] = result["preview"]
     present = cache_previews(wanted)
-    for result, path in zip(targets, wanted):
-        result["url"] = path.as_uri() if path in present else ""
-        result["previewFetch"] = True
+    for result, thumb_path, preview_path in zip(targets, thumb_paths, preview_paths):
+        result["url"] = thumb_path.as_uri() if thumb_path in present else ""
+        if preview_path in present:
+            result["preview"] = preview_path.as_uri()
+            result["previewFetch"] = False
+        else:
+            result["previewFetch"] = True
     prune_preview_cache(directory)
 
 
