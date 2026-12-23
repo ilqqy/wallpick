@@ -483,3 +483,44 @@ marker.write_bytes(image.read_bytes())
         finally:
             process.terminate()
             process.wait(timeout=5)
+
+    # Closing the popup ends the process, but never a job it has started.
+    shell = runtime / "src/shell.qml"
+    shell.write_text(shell.read_text().replace("ShellId wallpick", "ShellId wallpick-exit-test"))
+    finished = root / "job-finished"
+    (runtime / "scripts/actions.py").write_text(
+        "import pathlib, sys, time\n"
+        "if sys.argv[1] == 'randomanime':\n"
+        f"    time.sleep(1); pathlib.Path({str(finished)!r}).touch()\n"
+        "print('{}')\n")
+
+    def shell_ipc(function):
+        return subprocess.check_output(["qs", "-p", str(shell), "ipc", "call", "wallpick", function],
+                                       env=env, text=True, stderr=subprocess.DEVNULL).strip()
+
+    for opens in (True, False):
+        finished.unlink(missing_ok=True)
+        with (root / "exit.log").open("w+") as log:
+            process = subprocess.Popen(["qs", "-p", str(shell), "--no-duplicate"], stdout=log, stderr=log,
+                                       env=dict(env, WALLPICK_OPEN="1" if opens else "0"))
+            try:
+                wait_for(lambda: shell_ipc("status"), lambda s: s == ("open" if opens else "closed"))
+                time.sleep(0.5)
+                assert process.poll() is None, "A fresh instance must wait for its first request"
+                shell_ipc("randomAnime")
+                if opens:
+                    shell_ipc("close")
+                    time.sleep(0.3)
+                    assert process.poll() is None and not finished.exists(), "Closing must not cut a job short"
+                process.wait(timeout=8)
+                assert finished.exists() and process.returncode == 0, process.returncode
+            except Exception:
+                log.flush()
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
+                raise
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+    print("PASS: the process ends with its popup or job, and never cuts a job short")

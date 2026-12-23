@@ -59,6 +59,7 @@ Item {
     property string previewOutput: ""
 
     property string lastScan: ""
+    readonly property bool makingThumbs: thumbProcess.running
 
     signal actionFinished(string operation, bool success)
     signal searchFinished(bool success)

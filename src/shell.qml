@@ -12,6 +12,17 @@ ShellRoot {
     property bool openRequested: false
     property int openGeneration: 0
     property int queryGeneration: 0
+    // Closed means gone: nothing stays in memory between uses. A download,
+    // an apply or half-made thumbnails finish first. Until something was asked
+    // of it, a fresh instance waits for its first request.
+    property bool used: false
+    readonly property bool working: opened || openRequested || wallpapers.busy || wallpapers.makingThumbs
+    onWorkingChanged: {
+        if (opened || openRequested || wallpapers.busy) used = true
+        Qt.callLater(quitWhenDone)
+    }
+    function quitWhenDone() { if (used && !working) Qt.quit() }
+    Component.onCompleted: if (Quickshell.env("WALLPICK_OPEN") === "1") open()
 
     function targetScreen() {
         const screens = Quickshell.screens

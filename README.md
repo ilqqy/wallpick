@@ -133,7 +133,9 @@ wallpick fetch workshop rain
 wallpick steam-login your_account_name
 ```
 
-The `random-*` commands send requests to the running UI; `apply`, `favorite`, `undo`, and `fetch` run the bundled backend directly. Unlike the Random button, `random-*` and `fetch` apply the wallpaper immediately, which suits a key or Waybar binding.
+Wallpick runs only while its popup is open: closing it frees its memory, after any download or wallpaper change in progress has finished. Searches and the chosen collection start fresh next time.
+
+The `random-*` commands send requests to the UI, starting it for the job if needed; `apply`, `favorite`, `undo`, and `fetch` run the bundled backend directly. Unlike the Random button, `random-*` and `fetch` apply the wallpaper immediately, which suits a key or Waybar binding.
 
 In the popup: **Esc** closes, **Left/Right** and **Home/End** browse, **Enter** applies once the preview has loaded, **F** adds or removes a favorite, **Z** undoes the last wallpaper change, **R** runs Random for the selected source, and **/** focuses the search field. These keys also work on a Russian layout. In the source menu, **Up/Down** choose and **Enter** selects. In the search field, Enter lists the results and moves focus to the gallery, so you can browse with the arrow keys and press Enter to apply. The carousel also supports dragging and the mouse wheel.
 

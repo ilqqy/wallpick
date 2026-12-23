@@ -5,11 +5,19 @@ project_dir="${WALLPICK_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
 qs_bin="${WALLPICK_QS:-qs}"
 python_bin="${WALLPICK_PYTHON:-python3}"
 find_instance() {
-    "$qs_bin" list --all --json | "$python_bin" -c '
-import json, sys
-instances = [i for i in json.load(sys.stdin) if i.get("shell_id") == "wallpick"]
-print(instances[0]["id"] if instances else "")
-'
+    # Runs on every open, so it reads the JSON without starting Python.
+    local line id=""
+    while IFS= read -r line; do
+        case "$line" in
+            *'"id": "'*) id="${line#*\"id\": \"}"; id="${id%%\"*}" ;;
+            *'"shell_id": "wallpick"'*) echo "$id"; return ;;
+        esac
+    done < <("$qs_bin" list --all --json 2>/dev/null)
+}
+start() {
+    enable_compositor_blur
+    WALLPICK_OPEN="$1" "$qs_bin" -p "$project_dir/src" --no-duplicate --daemonize
+    target=(-p "$project_dir/src" ipc)
 }
 enable_compositor_blur() {
     # Hyprland 0.55 does not expose ext-background-effect-v1. A namespace-
@@ -63,22 +71,22 @@ case "${1:-open}" in
             random-workshop) ipc_function=randomWorkshop ;;
             *) ipc_function="$action" ;;
         esac
-        # Usually it is running: ask it directly, without looking it up first.
-        "$qs_bin" -p "$project_dir/src" ipc call wallpick "$ipc_function" 2>/dev/null && exit 0
-        instance="$(find_instance)"
-        if [[ -z "$instance" ]]; then
-            if [[ "$action" == close || "$action" == status ]]; then
-                [[ "$action" == status ]] && echo stopped
-                exit 0
+        # It runs only while open or working, so usually this starts it. A
+        # running one may come from another installation, or be about to quit.
+        for attempt in {1..200}; do
+            if (( attempt % 20 == 1 )) || [[ -n "${instance:-}" ]]; then
+                instance="$(find_instance)"
+                if [[ -n "$instance" ]]; then
+                    target=(ipc -i "$instance")
+                else
+                    case "$action" in
+                        status) echo stopped; exit 0 ;;
+                        close|refresh) exit 0 ;;
+                        open|toggle) start 1; ipc_function=open ;;
+                        *) start 0 ;;
+                    esac
+                fi
             fi
-            enable_compositor_blur
-            "$qs_bin" -p "$project_dir/src" --no-duplicate --daemonize
-            target=(-p "$project_dir/src" ipc)
-        else
-            # Started from another installation, such as before an update.
-            target=(ipc -i "$instance")
-        fi
-        for _ in {1..200}; do
             if "$qs_bin" "${target[@]}" call wallpick status >/dev/null 2>&1; then
                 exec "$qs_bin" "${target[@]}" call wallpick "$ipc_function"
             fi
