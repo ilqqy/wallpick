@@ -79,6 +79,8 @@ The package starts `awww-daemon` on demand if one is not already running. It sto
 
 Existing images in those folders appear automatically. Failed downloads leave the current wallpaper marker intact.
 
+To stay fast, Wallpick keeps gallery thumbnails, remote previews and recent answers from the sites in `~/.cache/wallpick`. The same search repeated within 15 minutes shows the same list; Random always asks again. The folder is safe to delete.
+
 ## Declarative installation
 
 Add Wallpick to your flake inputs:

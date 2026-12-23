@@ -44,7 +44,8 @@ with tempfile.TemporaryDirectory(prefix="wallpick-test-") as directory:
     # The real Steam folders and steamcmd login stay out of the checks.
     env = dict(os.environ, WALLPICK_PICTURES_DIR=str(pictures), WALLPICK_STEAM_DIR=str(root / "steam"),
                XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
-               XDG_STATE_HOME=str(root / "state"))
+               XDG_STATE_HOME=str(root / "state"),
+               XDG_CACHE_HOME=str(root / "cache"))
 
     def scan():
         return json.loads(subprocess.check_output([sys.executable, str(BACKEND), "scan"], env=env))
@@ -112,14 +113,26 @@ if sys.argv[1] == 'shuffle':
     counter.write_text(str(draw))
     if draw > 1:
         time.sleep(1)
+    if draw == 3:
+        raise SystemExit(1)
     print(json.dumps({'source': sys.argv[3], 'page': int(sys.argv[4]), 'more': True,
                       'results': [{'key': f'draw:{draw}', 'id': '1'}]}))
-    raise SystemExit(draw == 3)
+    raise SystemExit(0)
 if sys.argv[1] == 'search':
     (root / 'search-argv.json').write_text(json.dumps(sys.argv[1:]))
     source, page = sys.argv[3], int(sys.argv[4])
     if sys.argv[5:] == ['first']:
         time.sleep(1)
+    if sys.argv[5:] == ['partial']:
+        # A fast board first, everything a second later, then cached previews.
+        def lines(ids, **more):
+            print(json.dumps({'source': source, 'page': page, 'results': [{'key': i, 'id': i} for i in ids], **more}), flush=True)
+        lines('abcd', partial=True)
+        time.sleep(1)
+        lines('axbycd', more=True)
+        time.sleep(1)
+        print(json.dumps({'previews': {'x': 'file:///cache/x.jpg'}}), flush=True)
+        raise SystemExit(0)
     if sys.argv[5:] in (['sparse'], ['empty']):
         # Filters can leave a page empty although later pages still match.
         hit = sys.argv[5] == 'sparse' and page == 3
@@ -225,6 +238,14 @@ marker.write_bytes(image.read_bytes())
             ipc("searchMore")
             more = wait_for(search_state, lambda s: not s["searching"] and s["page"] == 2)
             assert more["keys"] == [f"anime:{i}" for i in range(6)] and not more["more"], more
+            ipc("searchPartial")
+            first = wait_for(search_state, lambda s: s["keys"])
+            assert first["keys"] == list("abcd") and first["searching"], first
+            whole = wait_for(search_state, lambda s: not s["searching"])
+            assert whole["keys"] == list("abxycd") and whole["more"] and whole["page"] == 1, whole
+            wait_for(lambda: json.loads(ipc("previewState")), lambda s: s["cache"].get("x") == "file:///cache/x.jpg")
+            assert search_state()["keys"] == list("abxycd") and not search_state()["error"]
+            print("PASS: early results are listed at once and seen cards stay in place")
             ipc("shuffle")
             wait_for(search_state, lambda s: not s["searching"] and s["keys"] == ["draw:1"])
             ipc("shuffle")
@@ -263,8 +284,8 @@ marker.write_bytes(image.read_bytes())
             def preview_state():
                 return json.loads(ipc("previewState"))
             ipc("preview", "7")
-            cached = wait_for(preview_state, lambda s: not s["running"] and s["cache"])
-            assert cached["cache"] == {"anime:danbooru_7": "file:///cache/danbooru_7-preview.jpg"}, cached
+            cached = wait_for(preview_state, lambda s: not s["running"] and "anime:danbooru_7" in s["cache"])
+            assert cached["cache"]["anime:danbooru_7"] == "file:///cache/danbooru_7-preview.jpg", cached
             assert not cached["busy"], "A preview must not occupy the action slot"
             args = json.loads((root / "preview-argv.json").read_text())
             assert args == ["preview", "--", "anime", "7", "https://cdn.donmai.us/sample/7.jpg"], args

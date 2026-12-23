@@ -6,8 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
-import subprocess
 import sys
 import time
 from urllib.parse import quote
@@ -28,6 +28,11 @@ FOLDERS = {
 
 def pictures_dir() -> Path:
     return Path(os.environ.get("WALLPICK_PICTURES_DIR", "~/Pictures")).expanduser().resolve()
+
+
+def file_url(path: Path) -> str:
+    # Path.as_uri() imports the whole HTTP stack, a third of a scan's time.
+    return "file://" + quote(os.fsencode(path))
 
 
 def digest(path: Path) -> str:
@@ -54,10 +59,121 @@ def images(folder: Path) -> list[Path]:
     return [path for _, path in sorted(files, key=lambda entry: entry[0], reverse=True)]
 
 
+# What is known about unchanged files, by path. None (the default) reads every
+# file anew; only the scan command loads and saves it.
+known_files: dict | None = None
+
+
+def cache_dir() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "wallpick"
+
+
+def known(path: Path, field: str, read):
+    """read()'s value, remembered while the file's size and time stay the same."""
+    if known_files is None:
+        return read()
+    stat = path.stat()
+    stamp = [stat.st_mtime_ns, stat.st_size]
+    entry = known_files.get(str(path))
+    if not entry or entry.get("stamp") != stamp:
+        entry = known_files[str(path)] = {"stamp": stamp}
+    if field not in entry:
+        entry[field] = read()
+    return entry[field]
+
+
+def scan_with_memory() -> dict:
+    """scan(), reading only the files that changed since the last one."""
+    global known_files
+    path = cache_dir() / "files.json"
+    try:
+        saved = path.read_text(encoding="utf-8")
+        loaded = json.loads(saved)
+        known_files = loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        saved, known_files = "", {}
+    result = scan()
+    seen = {item["path"] for source in result["sources"].values() for item in source["items"]}
+    seen.add((result["current"] or {}).get("path"))
+    memory = json.dumps({key: value for key, value in known_files.items() if key in seen})
+    if memory != saved:
+        partial = path.with_name(f".files.{secrets.token_hex(4)}.part")
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            partial.write_text(memory, encoding="utf-8")
+            os.replace(partial, path)
+        except OSError as error:
+            print(f"wallpick: {error}", file=sys.stderr)
+        finally:
+            partial.unlink(missing_ok=True)
+    return result
+
+
+# Gallery cards show at most 360×204; decoding a 4K original for each is slow.
+THUMB_SIZE = (360, 204)
+
+
+def thumb_path(path: Path, stat: os.stat_result) -> Path:
+    name = hashlib.sha1(f"{path}|{stat.st_mtime_ns}|{stat.st_size}".encode()).hexdigest()
+    return cache_dir() / "thumbs" / f"{name}.jpg"
+
+
+def unthumbable(path: Path) -> bool:
+    try:
+        return thumb_path(path, path.stat()).with_suffix(".none").exists()
+    except OSError:
+        return True
+
+
+def make_thumb(path: Path, target: Path) -> bool:
+    from PIL import Image
+    partial = target.with_name(f".{target.name}.{secrets.token_hex(4)}.part")
+    try:
+        with Image.open(path) as image:
+            image.draft("RGB", THUMB_SIZE)
+            scale = max(THUMB_SIZE[0] / image.width, THUMB_SIZE[1] / image.height)
+            picture = image.convert("RGB")
+            if scale < 1:
+                size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+                picture = picture.resize(size, Image.Resampling.LANCZOS, reducing_gap=2)
+            picture.save(partial, format="JPEG", quality=88)
+        os.replace(partial, target)
+        return True
+    except Exception as error:  # The card falls back to the original.
+        print(f"wallpick: no thumbnail for {path.name}: {error}", file=sys.stderr)
+        target.with_suffix(".none").touch()  # Not worth another try until the file changes.
+        return False
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def make_thumbs() -> dict:
+    """Create the missing gallery thumbnails and drop those of changed files."""
+    from concurrent.futures import ThreadPoolExecutor  # Slow to import; a scan does without.
+    os.nice(10)
+    wanted = {}
+    for name in FOLDERS.values():
+        for path in images(pictures_dir() / name):
+            try:
+                wanted[thumb_path(path, path.stat())] = path
+            except OSError:
+                continue
+    directory = cache_dir() / "thumbs"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    present = {file.with_suffix(".jpg") for pattern in ("*.jpg", "*.none") for file in directory.glob(pattern)}
+    for stale in present - wanted.keys():
+        for suffix in (".jpg", ".none"):
+            stale.with_suffix(suffix).unlink(missing_ok=True)
+    jobs = [(path, target) for target, path in wanted.items() if target not in present]
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        made = sum(pool.map(lambda job: make_thumb(*job), jobs))
+    return {"made": made}
+
+
 def dimensions(path: Path) -> tuple[int, int]:
     """The picture's size from its header, or zeros when it cannot be read."""
     try:
-        from PIL import Image  # Only a scan needs it; "cursor" must stay fast.
+        from PIL import Image  # Slow to import, and unchanged files do not need it.
         with Image.open(path) as image:
             return image.size
     except Exception:  # A damaged file must not hide the rest of the folder.
@@ -66,12 +182,14 @@ def dimensions(path: Path) -> tuple[int, int]:
 
 def record(path: Path, source: str, applied: bool = False, favorite: bool = False) -> dict:
     stat = path.stat()
-    width, height = dimensions(path)
+    width, height = known(path, "size", lambda: dimensions(path))
+    thumb = thumb_path(path, stat)
     return {
         "path": str(path),
         # The current marker is overwritten in place. A revision in the URL
         # invalidates Qt's image cache without changing the command path.
-        "url": path.as_uri() + f"?v={stat.st_mtime_ns}",
+        "url": file_url(path) + f"?v={stat.st_mtime_ns}",
+        "thumb": file_url(thumb) if thumb.is_file() else "",
         "name": path.name,
         "source": source,
         "mtime": stat.st_mtime,
@@ -80,6 +198,10 @@ def record(path: Path, source: str, applied: bool = False, favorite: bool = Fals
         "width": width,
         "height": height,
     }
+
+
+def file_digest(path: Path) -> str:
+    return known(path, "digest", lambda: digest(path))
 
 
 def favorite_check():
@@ -101,10 +223,10 @@ def favorite_check():
             digests[size] = set()
             for favorite in by_size[size]:
                 try:
-                    digests[size].add(digest(favorite))
+                    digests[size].add(file_digest(favorite))
                 except OSError:
                     continue
-        return digest(path) in digests[size]
+        return file_digest(path) in digests[size]
 
     return is_favorite
 
@@ -115,7 +237,7 @@ def scan() -> dict:
     current = current_files[0] if current_files else None
     try:
         current_size = current.stat().st_size if current else None
-        current_digest = digest(current) if current else None
+        current_digest = file_digest(current) if current else None
         current_record = record(current, "current", True) if current else None
     except OSError:
         # wallset replaces the marker; a concurrent scan can catch it between files.
@@ -132,13 +254,14 @@ def scan() -> dict:
             same = False
             try:
                 if current and path.stat().st_size == current_size:
-                    same = digest(path) == current_digest
+                    same = file_digest(path) == current_digest
                 collection.append(record(path, key, same, key == "favorites" or is_favorite(path)))
             except OSError:
                 continue
         sources[key] = {"exists": folder.is_dir(), "path": str(folder), "items": collection}
         all_items.extend(collection)
 
+    missing_thumbs = any(not item["thumb"] and not unthumbable(Path(item["path"])) for item in all_items)
     add_workshop_items(sources["workshop"])
 
     # Keep the separate questionable collection out of the default feed.
@@ -148,7 +271,7 @@ def scan() -> dict:
 
     applied_path = next((item["path"] for item in all_items if item["applied"]), "")
     return {"pictures": str(root), "sources": sources,
-            "current": current_record, "appliedPath": applied_path}
+            "current": current_record, "appliedPath": applied_path, "missingThumbs": missing_thumbs}
 
 
 def add_workshop_items(source: dict) -> None:
@@ -160,7 +283,7 @@ def add_workshop_items(source: dict) -> None:
         stem = f"workshop_{entry['id']}"
         if stem in saved:
             continue
-        preview = entry["preview"].as_uri() if entry["preview"] else ""
+        preview = file_url(entry["preview"]) if entry["preview"] else ""
         pending.append({
             "key": f"workshop:{stem}",
             "id": entry["id"],
@@ -266,30 +389,16 @@ def favorite_selected(raw_path: str) -> dict:
     return {"path": str(candidate), "name": candidate.name}
 
 
-def cursor_position() -> dict:
-    """Optional host integration; absence of hyprctl must not prevent opening."""
-    command = shutil.which("hyprctl")
-    if not command or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        return {}
-    try:
-        output = subprocess.run([command, "cursorpos", "-j"], capture_output=True,
-                                text=True, check=True, timeout=0.5)
-        value = json.loads(output.stdout)
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {}
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["scan", "favorite-selected", "unfavorite-selected", "cursor"])
+    parser.add_argument("command", choices=["scan", "favorite-selected", "unfavorite-selected", "thumbs"])
     parser.add_argument("path", nargs="?")
     args = parser.parse_args()
     try:
         if args.command == "scan":
-            result = scan()
-        elif args.command == "cursor":
-            result = cursor_position()
+            result = scan_with_memory()
+        elif args.command == "thumbs":
+            result = make_thumbs()
         else:
             if not args.path:
                 parser.error(f"{args.command} requires a path")

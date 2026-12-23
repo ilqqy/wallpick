@@ -200,7 +200,7 @@ FocusScope {
                             Image {
                                 id: thumb
                                 anchors.fill: parent
-                                source: card.visible && card.wallpaper ? card.wallpaper.url : ""
+                                source: card.visible && card.wallpaper ? card.wallpaper.thumb || card.wallpaper.url : ""
                                 sourceSize.width: 360
                                 sourceSize.height: 204
                                 asynchronous: true

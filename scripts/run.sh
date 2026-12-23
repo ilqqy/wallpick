@@ -63,6 +63,8 @@ case "${1:-open}" in
             random-workshop) ipc_function=randomWorkshop ;;
             *) ipc_function="$action" ;;
         esac
+        # Usually it is running: ask it directly, without looking it up first.
+        "$qs_bin" -p "$project_dir/src" ipc call wallpick "$ipc_function" 2>/dev/null && exit 0
         instance="$(find_instance)"
         if [[ -z "$instance" ]]; then
             if [[ "$action" == close || "$action" == status ]]; then
@@ -71,21 +73,19 @@ case "${1:-open}" in
             fi
             enable_compositor_blur
             "$qs_bin" -p "$project_dir/src" --no-duplicate --daemonize
+            target=(-p "$project_dir/src" ipc)
+        else
+            # Started from another installation, such as before an update.
+            target=(ipc -i "$instance")
         fi
-        ready=false
-        for _ in {1..100}; do
-            instance="$(find_instance)"
-            if [[ -n "$instance" ]] && "$qs_bin" ipc -i "$instance" call wallpick status >/dev/null 2>&1; then
-                ready=true
-                break
+        for _ in {1..200}; do
+            if "$qs_bin" "${target[@]}" call wallpick status >/dev/null 2>&1; then
+                exec "$qs_bin" "${target[@]}" call wallpick "$ipc_function"
             fi
-            sleep 0.1
+            sleep 0.03
         done
-        if [[ "$ready" != true ]]; then
-            echo "Wallpick did not become ready within 10 seconds; inspect its Quickshell log." >&2
-            exit 1
-        fi
-        exec "$qs_bin" ipc -i "$instance" call wallpick "$ipc_function"
+        echo "Wallpick did not become ready within 10 seconds; inspect its Quickshell log." >&2
+        exit 1
         ;;
     --help|-h) echo "Usage: wallpick [open|close|toggle|status|stop|refresh|foreground|random-anime|random-wall|random-gooner|random-workshop|apply PATH|favorite|undo|fetch SOURCE TAGS...|steam-login [ACCOUNT]]" ;;
     *) echo "Unknown command. Run wallpick --help." >&2; exit 2 ;;

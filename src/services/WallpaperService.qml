@@ -39,7 +39,8 @@ Item {
     property string searchError: ""
     property var searchRequest: null
     property var pendingSearch: null
-    property string searchOutput: ""
+    // Cards up to here have been seen; results that arrive later go after them.
+    property int keepResults: 0
 
     // Tag completions for the words typed so far.
     property var suggestions: []
@@ -56,6 +57,8 @@ Item {
     property var previewRequest: null
     property var pendingPreview: null
     property string previewOutput: ""
+
+    property string lastScan: ""
 
     signal actionFinished(string operation, bool success)
     signal searchFinished(bool success)
@@ -178,13 +181,41 @@ Item {
         }
         pendingSearch = null
         searchRequest = request
-        searchOutput = ""
         const argv = ["timeout", "--signal=TERM", "--kill-after=5s", "90s",
                       AppConfig.pythonCommand, AppConfig.actionsPath, request.shuffled ? "shuffle" : "search", "--",
                       request.source, String(request.page)]
         for (const word of request.words)
             argv.push(word)
         searchProcess.exec(argv)
+    }
+
+    // The backend prints a list as soon as the first board answers, then the
+    // full one, then the hero previews it cached meanwhile.
+    function receiveSearch(line) {
+        const request = searchRequest
+        if (!request || pendingSearch) return
+        let parsed = null
+        try { parsed = JSON.parse(line) } catch (exception) { return }
+        if (parsed.previews) {
+            previewCache = Object.assign({}, previewCache, parsed.previews)
+            return
+        }
+        if (!Array.isArray(parsed.results)) return
+        // Pages can overlap when the source changes between requests.
+        const kept = request.page > 1 ? results : request.shown ? results.slice(0, keepResults) : []
+        const seen = new Set(kept.map(result => result.key))
+        const added = parsed.results.filter(result => !seen.has(result.key) && seen.add(result.key))
+        results = kept.concat(added)
+        request.shown = true
+        searchError = ""
+        if (!parsed.partial) {
+            request.finished = true
+            searching = false
+            resultsPage = request.page
+            emptyPages = results.length > (request.page > 1 ? kept.length : 0) ? 0 : emptyPages + 1
+            resultsMore = !!parsed.more && emptyPages < maxEmptyPages
+        }
+        searchFinished(true)
     }
 
     function fetchPreview(result) {
@@ -241,6 +272,12 @@ Item {
         id: scanProcess
         stdout: StdioCollector {
             onStreamFinished: {
+                // Nothing changed on disk: keep the gallery as it is.
+                if (text && text === service.lastScan && !service.currentUncertain) {
+                    if (service.error.startsWith("Could not scan")) service.error = ""
+                    service.scanning = false
+                    return
+                }
                 try {
                     const parsed = JSON.parse(text)
                     if (parsed.current) {
@@ -258,6 +295,9 @@ Item {
                         parsed.current = Object.assign({}, service.lastKnownImage, { stale: true })
                     }
                     service.catalog = parsed
+                    service.lastScan = text
+                    if (parsed.missingThumbs && !thumbProcess.running)
+                        thumbProcess.exec([AppConfig.pythonCommand, AppConfig.backendPath, "thumbs"])
                     if (service.error.startsWith("Could not scan")) service.error = ""
                 } catch (exception) {
                     service.error = "Could not read wallpaper folders"
@@ -282,8 +322,25 @@ Item {
     }
 
     Process {
+        id: thumbProcess
+        stdout: StdioCollector {
+            onStreamFinished: {
+                let made = 0
+                try { made = JSON.parse(text).made } catch (exception) { made = 0 }
+                if (made > 0) service.refresh()
+            }
+        }
+        stderr: StdioCollector {
+            onStreamFinished: {
+                if (text.trim())
+                    console.warn("wallpick thumbs:", text.trim())
+            }
+        }
+    }
+
+    Process {
         id: searchProcess
-        stdout: StdioCollector { onStreamFinished: service.searchOutput = text }
+        stdout: SplitParser { onRead: line => service.receiveSearch(line) }
         stderr: StdioCollector {
             onStreamFinished: {
                 if (text.trim())
@@ -297,30 +354,20 @@ Item {
                 Qt.callLater(() => { if (service.pendingSearch) service.startSearch(service.pendingSearch) })
                 return
             }
-            // Cleared while running: the output belongs to nobody.
-            if (!request)
+            // Cleared while running, or complete before its previews were cached.
+            if (!request || request.finished)
                 return
             service.searching = false
-            let parsed = null
-            if (exitCode === 0) {
-                try { parsed = JSON.parse(service.searchOutput) } catch (exception) { parsed = null }
-            }
-            if (!parsed || !Array.isArray(parsed.results)) {
-                if (request.page === 1) service.results = []
-                service.searchError = exitCode === 124 ? "The search timed out. Please try again."
-                                    : "Search failed. Check the network or try other tags."
-                service.searchFinished(false)
+            if (request.shown) {
+                // Some boards answered; keep what they listed.
+                service.resultsPage = request.page
+                service.searchFinished(true)
                 return
             }
-            // Pages can overlap when the source changes between requests.
-            const seen = new Set(request.page === 1 ? [] : service.results.map(result => result.key))
-            const added = parsed.results.filter(result => !seen.has(result.key) && seen.add(result.key))
-            service.results = request.page === 1 ? added : service.results.concat(added)
-            service.resultsPage = request.page
-            service.emptyPages = added.length ? 0 : service.emptyPages + 1
-            service.resultsMore = !!parsed.more && service.emptyPages < service.maxEmptyPages
-            service.searchError = ""
-            service.searchFinished(true)
+            if (request.page === 1) service.results = []
+            service.searchError = exitCode === 124 ? "The search timed out. Please try again."
+                                : "Search failed. Check the network or try other tags."
+            service.searchFinished(false)
         }
     }
 

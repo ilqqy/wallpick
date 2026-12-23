@@ -6,11 +6,10 @@ network, image validation, and wallpaper changes cannot block the QML thread.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from difflib import SequenceMatcher
 import fcntl
-from functools import lru_cache
 from itertools import chain, zip_longest
 import json
 import os
@@ -22,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import quote, urlsplit
 import warnings
@@ -30,6 +30,7 @@ from PIL import Image, UnidentifiedImageError
 
 import backend
 import scenepkg
+import webcache
 import workshop
 
 
@@ -69,6 +70,10 @@ SEARCH_BOORUS = {
 # Boards whose tag lists complete what is being typed; yande.re adds little to these.
 SUGGEST_BOORUS = {"anime": ("konachan.net", DANBOORU), "gooner": ("konachan.com",)}
 SUGGEST_LIMIT = 7
+# How long remote answers are reused: tags hardly change, listings do.
+TAGS_FRESH = 3 * 24 * 3600
+LISTING_FRESH = 15 * 60
+MAX_LOOKUPS = 8
 SEARCH_SOURCES = ("anime", "general", "gooner", "workshop")
 WORKSHOP_HOST = "steamcommunity.com"
 WORKSHOP_FILES = "steamusercontent.com"
@@ -507,7 +512,44 @@ def fetch_json(url: str) -> object:
         raise ActionError("Wallpaper service returned invalid data") from error
 
 
-@lru_cache(maxsize=None)
+class SharedLookup:
+    """Remembers a lookup's answers and lets one be started before it is
+    needed: a later call waits for the request already on its way."""
+
+    slots = threading.BoundedSemaphore(MAX_LOOKUPS)
+
+    def __init__(self, function):
+        self.function = function
+        self.answers = {}
+        self.lock = threading.Lock()
+
+    def start(self, *args) -> Future:
+        with self.lock:
+            answer = self.answers.get(args)
+            if answer is None:
+                answer = self.answers[args] = Future()
+                # Daemon threads: an unused early lookup must not delay exit.
+                threading.Thread(target=self.run, args=(answer, args), daemon=True).start()
+        return answer
+
+    def run(self, answer: Future, args: tuple) -> None:
+        try:
+            with self.slots:
+                answer.set_result(self.function(*args))
+        except BaseException as error:
+            with self.lock:
+                self.answers.pop(args, None)
+            answer.set_exception(error)
+
+    def __call__(self, *args):
+        return self.start(*args).result()
+
+    def cache_clear(self) -> None:
+        with self.lock:
+            self.answers.clear()
+
+
+@SharedLookup
 def tag_lookup(site: str, pattern: str) -> tuple[tuple[str, int, bool], ...]:
     """Tags on the board matching the pattern as (name, post count, is an
     artist), most used first."""
@@ -518,7 +560,7 @@ def tag_lookup(site: str, pattern: str) -> tuple[tuple[str, int, bool], ...]:
                f"&search%5Bname_or_alias_matches%5D={quote(pattern, safe='')}")
     else:
         url = f"https://{site}/tag.json?limit={TAG_LOOKUP_LIMIT}&order=count&name={quote(pattern, safe='')}"
-    data = fetch_json(url)
+    data = webcache.cached(url, TAGS_FRESH, lambda: fetch_json(url))
     if not isinstance(data, list):
         raise ActionError(f"{BOORUS[site]['label']} tag search returned invalid data")
     count, kind = ("post_count", "category") if danbooru else ("count", "type")
@@ -527,12 +569,12 @@ def tag_lookup(site: str, pattern: str) -> tuple[tuple[str, int, bool], ...]:
                  and isinstance(entry.get(count), int) and entry[count] > 0)
 
 
-@lru_cache(maxsize=None)
+@SharedLookup
 def danbooru_alias_lookup(pattern: str) -> tuple[tuple[str, str], ...]:
     """Active Danbooru aliases matching antecedent pattern as (antecedent, consequent)."""
     url = (f"https://{DANBOORU}/tag_aliases.json?limit=25&search%5Bstatus%5D=active"
            f"&search%5Bantecedent_name_matches%5D={quote(pattern, safe='')}")
-    data = fetch_json(url)
+    data = webcache.cached(url, TAGS_FRESH, lambda: fetch_json(url))
     if not isinstance(data, list):
         return ()
     return tuple((entry["antecedent_name"], entry["consequent_name"]) for entry in data
@@ -739,6 +781,25 @@ def plain_word(word: str) -> bool:
     return not colon or prefix.lower() not in METATAGS
 
 
+def start_lookups(site: str, items: list[tuple[bool, str]]) -> None:
+    """Request together what resolve_counted() is about to ask for one by one.
+    Danbooru can take over a second to answer each."""
+    leading = []
+    for negative, word in items[:MAX_PHRASE_WORDS]:
+        if negative or not plain_word(word):
+            break
+        leading.append(word)
+    for end in range(len(leading), 1, -1):
+        tag_lookup.start(site, "*" + "*".join(leading[:end]) + "*")
+        danbooru_alias_lookup.start("_".join(leading[:end]))
+    for _, word in items[:MAX_PHRASE_WORDS]:
+        if plain_word(word):
+            tag_lookup.start(site, contains_pattern(site, word))
+            if BOORUS[site]["kind"] == "danbooru":
+                tag_lookup.start(site, f"{word}_*")
+                tag_lookup.start(site, word)
+
+
 def resolve_counted(site: str, words: list[str]) -> list[tuple[str, int | None]]:
     """Typed words as the board's tags with their post counts (None if
     unknown); negative tags keep their "-"."""
@@ -752,6 +813,8 @@ def resolve_counted(site: str, words: list[str]) -> list[tuple[str, int | None]]
         if plain_word(word):
             word = word.lower()
         items.append((negative, word))
+    if webcache.enabled:
+        start_lookups(site, items)
     # Danbooru has no forgiving fallback of its own; Konachan shares most of
     # its tag names and Danbooru resolves the remaining ones as aliases.
     fallback = "konachan.net" if BOORUS[site]["kind"] == "danbooru" else None
@@ -1060,7 +1123,8 @@ def booru_page(site: str, rating: str, source: str, words: list[str],
             url, rest = konachan_query(site, rating, words, minimum, order="random" if shuffled else "score",
                                        limit=limit, page=page), []
             convert = lambda post: konachan_result(post, source, site)  # noqa: E731
-        posts = fetch_json(url)
+        # A shuffled listing must be new every time.
+        posts = fetch_json(url) if shuffled else webcache.cached(url, LISTING_FRESH, lambda: fetch_json(url))
     except ActionError as error:
         raise ActionError(f"{label}: {error}") from error
     if not isinstance(posts, list):
@@ -1175,7 +1239,8 @@ def workshop_result(item: object, minimum: tuple[int, int]) -> dict:
 
 def workshop_page(words: list[str], page: int) -> tuple[list[dict], int]:
     """One page of matching Workshop videos and the number of pages."""
-    html = fetch_text(workshop_browse_url(words, page))
+    url = workshop_browse_url(words, page)
+    html = webcache.cached(url, LISTING_FRESH, lambda: fetch_text(url))
     parsed = workshop.browse_results(html)
     if parsed is None:
         items, pages = workshop_details(workshop.browse_ids(html)), page
@@ -1436,11 +1501,34 @@ def steam_login(arguments: list[str]) -> int:
     return 0
 
 
-def search(source: str, words: list[str], page: int = 1, *, shuffled: bool = False) -> dict:
+def merge(boards: list[list[dict]], owners: dict[str, str], shuffled: bool) -> list[dict]:
+    """The boards' results as one list, best-rated or random, without images
+    that appear on more than one board. "owners" names the result each image
+    is shown as, so one that is already on screen keeps its place."""
+    if shuffled:
+        # Each board's own order stays: its first previews are cached first.
+        turns = shuffle([index for index, results in enumerate(boards) for _ in results])
+        queues = [iter(results) for results in boards]
+        order = [next(queues[index]) for index in turns]
+    else:
+        # Alternate between boards so each one's best-rated posts lead.
+        order = [result for result in chain.from_iterable(zip_longest(*boards)) if result]
+    return [result for result in order
+            if not result.get("_md5") or owners.setdefault(result["_md5"], result["key"]) == result["key"]]
+
+
+def public(results: list[dict]) -> list[dict]:
+    return [{key: value for key, value in result.items() if key != "_md5"} for result in results]
+
+
+def search(source: str, words: list[str], page: int = 1, *, shuffled: bool = False, partial=None) -> dict:
     """List matching wallpapers without downloading or applying any of them.
 
     A shuffled list is a new random draw every time, so its pages are only
-    counted: the caller drops the few results it has already shown."""
+    counted: the caller drops the few results it has already shown.
+
+    "partial" is called with the results so far while slower boards are still
+    answering."""
     source = search_source(source)
     if not 1 <= page <= 1000:
         raise ActionError("Search page is out of range")
@@ -1454,7 +1542,8 @@ def search(source: str, words: list[str], page: int = 1, *, shuffled: bool = Fal
     if source == "general":
         # Relevance needs a query; an empty search shows the most popular.
         sorting = "random" if shuffled else "relevance" if words else "toplist"
-        data = fetch_json(wallhaven_query(words, minimum, sorting=sorting, page=1 if shuffled else page))
+        url = wallhaven_query(words, minimum, sorting=sorting, page=1 if shuffled else page)
+        data = fetch_json(url) if shuffled else webcache.cached(url, LISTING_FRESH, lambda: fetch_json(url))
         posts = data.get("data") if isinstance(data, dict) else None
         if not isinstance(posts, list):
             raise ActionError("Wallhaven search returned invalid data")
@@ -1463,37 +1552,33 @@ def search(source: str, words: list[str], page: int = 1, *, shuffled: bool = Fal
         more = isinstance(last, int) and (1 if shuffled else page) < last
         return {"source": source, "page": page, "more": more, "results": convert_posts(posts, wallhaven_result)}
     boards = SEARCH_BOORUS[source]
+
+    def board(site: str, rating: str) -> tuple[list[dict], bool]:
+        results, more = booru_page(site, rating, source, words, minimum, 1 if shuffled else page, shuffled=shuffled)
+        if shuffled:
+            results = shuffle(results)
+        proxy_thumbnails(results)
+        return results, more
+
     # The boards are queried side by side; one that is down or rejects the
     # query only loses its own share of the results.
+    pages, errors, owners = {}, [], {}
     with ThreadPoolExecutor(max_workers=len(boards)) as pool:
-        futures = [pool.submit(booru_page, site, rating, source, words, minimum, 1 if shuffled else page,
-                               shuffled=shuffled) for site, rating in boards]
-    pages, errors = [], []
-    for future in futures:
-        try:
-            pages.append(future.result())
-        except ActionError as error:
-            errors.append(error)
-            print(f"wallpick: {error}", file=sys.stderr)
+        futures = {pool.submit(board, site, rating): index for index, (site, rating) in enumerate(boards)}
+        for future in as_completed(futures):
+            try:
+                pages[futures[future]] = future.result()
+            except ActionError as error:
+                errors.append(error)
+                print(f"wallpick: {error}", file=sys.stderr)
+                continue
+            if partial and len(pages) + len(errors) < len(boards) and pages[futures[future]][0]:
+                ready = merge([pages[index][0] for index in sorted(pages)], owners, shuffled)
+                partial({"source": source, "page": page, "partial": True, "results": public(ready)})
     if not pages:
         raise errors[0]
-    # Alternate between boards so each one's best-rated posts lead the list,
-    # dropping identical images that appear on more than one board.
-    mixed = []
-    seen_md5 = set()
-    for result in chain.from_iterable(zip_longest(*(results for results, _ in pages))):
-        if result is None:
-            continue
-        digest = result.pop("_md5", "")
-        if digest:
-            if digest in seen_md5:
-                continue
-            seen_md5.add(digest)
-        mixed.append(result)
-    if shuffled:
-        mixed = shuffle(mixed)
-    proxy_thumbnails(mixed)
-    return {"source": source, "page": page, "more": any(more for _, more in pages), "results": mixed}
+    mixed = merge([pages[index][0] for index in sorted(pages)], owners, shuffled)
+    return {"source": source, "page": page, "more": any(more for _, more in pages.values()), "results": public(mixed)}
 
 
 def suggest(source: str, words: list[str]) -> list[dict]:
@@ -1543,33 +1628,34 @@ def proxied(result: dict) -> bool:
 
 
 def proxy_thumbnails(results: list[dict]) -> None:
-    """Cache proxied results' thumbnails (and the leading hero previews) locally
-    in one parallel curl batch so browsing is instant; remaining hero previews
-    are fetched on demand with the "preview" command."""
+    """Cache proxied results' thumbnails locally in one parallel curl batch.
+    Hero previews that are not cached yet are fetched afterwards."""
     targets = [result for result in results if proxied(result)]
     if not targets:
         return
     directory = preview_cache_dir()
-    wanted = {}
-    thumb_paths = []
-    preview_paths = []
-    for index, result in enumerate(targets):
-        thumb_path = directory / f"{result['stem']}-thumb.jpg"
-        preview_path = directory / f"{result['stem']}-preview.jpg"
-        thumb_paths.append(thumb_path)
-        preview_paths.append(preview_path)
-        wanted[thumb_path] = result["url"]
-        if index < PREVIEW_PRECACHE_COUNT or (preview_path.is_file() and preview_path.stat().st_size):
-            wanted[preview_path] = result["preview"]
-    present = cache_previews(wanted)
-    for result, thumb_path, preview_path in zip(targets, thumb_paths, preview_paths):
-        result["url"] = thumb_path.as_uri() if thumb_path in present else ""
-        if preview_path in present:
-            result["preview"] = preview_path.as_uri()
-            result["previewFetch"] = False
-        else:
-            result["previewFetch"] = True
+    thumbs = {result["key"]: directory / f"{result['stem']}-thumb.jpg" for result in targets}
+    present = cache_previews({thumbs[result["key"]]: result["url"] for result in targets})
+    for result in targets:
+        thumb, preview = thumbs[result["key"]], directory / f"{result['stem']}-preview.jpg"
+        result["url"] = thumb.as_uri() if thumb in present else ""
+        result["previewFetch"] = not (preview.is_file() and preview.stat().st_size)
+        if not result["previewFetch"]:
+            os.utime(preview)
+            result["preview"] = preview.as_uri()
+
+
+def precache_previews(results: list[dict]) -> dict[str, str]:
+    """Cache the leading hero previews that Qt cannot load itself, so stepping
+    through them is instant. Returns their file URLs by result key."""
+    waiting = [result for result in results if result.get("previewFetch")][:PREVIEW_PRECACHE_COUNT]
+    if not waiting:
+        return {}
+    directory = preview_cache_dir()
+    paths = {result["key"]: directory / f"{result['stem']}-preview.jpg" for result in waiting}
+    present = cache_previews({paths[result["key"]]: result["preview"] for result in waiting})
     prune_preview_cache(directory)
+    return {key: path.as_uri() for key, path in paths.items() if path in present}
 
 
 def fetch_preview(source: str, identifier: str, url: str) -> dict:
@@ -1642,8 +1728,18 @@ def main(argv: list[str] | None = None) -> int:
             # Read-only, so it neither takes nor waits for the action lock.
             if len(args.arguments) < 2 or not args.arguments[1].isdigit():
                 raise ActionError("Search requires a source, a page number and optional tags")
-            print(json.dumps(search(args.arguments[0], args.arguments[2:], int(args.arguments[1]),
-                                    shuffled=args.command == "shuffle"), ensure_ascii=False))
+            # One JSON object a line: any partial lists, the full one, and the
+            # previews cached after it.
+            def emit(data: dict) -> None:
+                print(json.dumps(data, ensure_ascii=False), flush=True)
+
+            page = int(args.arguments[1])
+            result = search(args.arguments[0], args.arguments[2:], page, shuffled=args.command == "shuffle",
+                            partial=emit if page == 1 else None)
+            emit(result)
+            previews = precache_previews(result["results"])
+            if previews:
+                emit({"previews": previews})
             return 0
         if args.command == "suggest":
             if not args.arguments:
@@ -1695,4 +1791,5 @@ def stop(signum: int, _frame: object) -> None:
 if __name__ == "__main__":
     # The UI cancels actions with SIGTERM; unwinding removes temporary files.
     signal.signal(signal.SIGTERM, stop)
+    webcache.enabled = True
     raise SystemExit(main())

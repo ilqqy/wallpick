@@ -44,6 +44,7 @@ ShellRoot {
         function random(command, words) { service.command = command; return true }
         property bool shuffled: false
         property int resultsPage: 0
+        property int keepResults: 0
         function search(source, words, random) {
             shuffled = random
             searched = (random ? "random " : "") + source + ":" + words.join(" ")

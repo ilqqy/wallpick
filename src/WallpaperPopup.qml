@@ -17,12 +17,11 @@ PanelWindow {
     // Some boards' previews only load through the backend's local cache; until
     // it has one, the blurred card thumbnail stands in.
     readonly property bool selectedNeedsFetch: selectedRemote && !!selectedItem.previewFetch
-    property string selectedUrl: !selectedItem ? ""
-        : selectedNeedsFetch ? (service.previewCache[selectedItem.key] || "")
-        : (selectedItem.preview || selectedItem.url)
+    property string selectedUrl: previewUrl(selectedItem)
     property string displayUrl: ""
     property string displayedUrl: ""
     property string previewError: ""
+    property int warmIndex: 0
     readonly property bool previewReady: heroImage.status === Image.Ready && displayUrl === selectedUrl && !!selectedUrl
     property string fetchMode: "randomanime"
     property bool sourceMenuOpen: false
@@ -78,6 +77,10 @@ PanelWindow {
     WlrLayershell.exclusionMode: ExclusionMode.Ignore
     WlrLayershell.keyboardFocus: visible ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
+    function previewUrl(item) {
+        return !item ? "" : item.remote && item.previewFetch ? (service.previewCache[item.key] || "")
+             : (item.preview || item.url)
+    }
     function sourceItems(key) {
         const data = service && service.catalog && service.catalog.sources ? service.catalog.sources[key] : null
         return data ? data.items : []
@@ -120,6 +123,7 @@ PanelWindow {
         sourceMenuOpen = false
         leaveResults()
         sourceKey = key
+        warmIndex = 0
         const info = AppConfig.sourceInfo.find(source => source.key === key)
         if (info.command) fetchMode = info.command
         gallery.pointerFocus = !viaKeyboard
@@ -207,6 +211,7 @@ PanelWindow {
         showingResults = true
         sourceKey = key
         gallery.lastPath = ""
+        warmIndex = 0
     }
     function searchFor(key, text) {
         const info = AppConfig.sourceInfo.find(source => source.key === key)
@@ -349,15 +354,19 @@ PanelWindow {
         }
     }
 
-    // Warm Qt's image cache for neighbouring remote previews (e.g. slow yande.re hosts).
+    Binding { target: window.service; property: "keepResults"; value: gallery.activeIndex + 6 }
+    // The selection loads first; its neighbours follow once it is on screen.
+    onPreviewReadyChanged: if (previewReady) warmIndex = gallery.activeIndex
+
+    // Warm Qt's image cache for neighbouring previews: slow hosts, large local files.
     // Qt drops a large image as soon as nothing shows it, so each slot keeps its
-    // item while it is within one step back and two ahead of the selection;
+    // item while it is within one step back and two ahead of the last picture shown;
     // the hero then takes the picture over instead of downloading it again.
     Repeater {
-        model: window.opened && window.showingResults ? 4 : 0
+        model: window.opened ? 4 : 0
         delegate: Image {
             readonly property var neighbor: {
-                const first = gallery.activeIndex - 1
+                const first = window.warmIndex - 1
                 const idx = first + ((index - first) % 4 + 4) % 4
                 return idx >= 0 && idx < window.galleryItems.length ? window.galleryItems[idx] : null
             }
@@ -368,8 +377,7 @@ PanelWindow {
             // Part of Qt's cache key: it must match heroImage or the hero
             // downloads the same picture again.
             fillMode: Image.PreserveAspectCrop
-            source: neighbor && neighbor.remote && !neighbor.previewFetch && neighbor.preview
-                ? neighbor.preview : ""
+            source: window.previewUrl(neighbor)
         }
     }
 

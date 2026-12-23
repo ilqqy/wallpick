@@ -9,6 +9,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import actions  # noqa: E402
 import backend  # noqa: E402
 import scenepkg  # noqa: E402
+import webcache  # noqa: E402
 
 
 class ActionsTest(unittest.TestCase):
@@ -381,9 +384,9 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(dan["name"], "Danbooru #7")
         self.assertTrue(dan["url"].startswith("file://") and dan["url"].endswith("/danbooru_7-thumb.jpg"))
         self.assertTrue(any("/360x360/" in url for url in observed))
-        self.assertTrue(any("/sample/" in url for url in observed))
-        self.assertTrue(dan["preview"].startswith("file://") and dan["preview"].endswith("/danbooru_7-preview.jpg"))
-        self.assertFalse(dan["previewFetch"])
+        self.assertFalse(any("/sample/" in url for url in observed), "Hero previews must not delay the list")
+        self.assertIn("/sample/", dan["preview"])
+        self.assertTrue(dan["previewFetch"])
         self.assertIn("/original/", dan["full"])
         danbooru_url = next(url for url in observed if "danbooru.donmai.us/posts.json" in url)
         for part in ("order%3Ascore", "rating%3Ag", "ratio%3A%3E%3D1.3", "bleach"):
@@ -416,14 +419,16 @@ class ActionsTest(unittest.TestCase):
             first, second = found["results"]
             thumb = cache / "wallpick" / "previews" / "danbooru_7-thumb.jpg"
             self.assertEqual(first["url"], thumb.as_uri())
-            # fake_process only writes /360x360/, so /sample/ failed and falls back to on-demand previewFetch.
             self.assertTrue(first["previewFetch"])
             self.assertEqual(second["url"], "")
             self.assertTrue(first["preview"].startswith("https://cdn.donmai.us/sample/"))
-            self.assertEqual(len(downloads), 4)
-            # A second search reuses the cached thumbnail (only 3 missing files requested).
+            self.assertEqual(len(downloads), 2)
+            # A second search reuses the cached thumbnail.
             actions.search("anime", ["bleach"])
-            self.assertEqual(len(downloads), 7)
+            self.assertEqual(len(downloads), 3)
+            # fake_process writes only /360x360/, so no hero preview arrives.
+            self.assertEqual(actions.precache_previews(found["results"]), {})
+            self.assertEqual(len(downloads), 5)
 
             preview = actions.fetch_preview("anime", "7", "https://cdn.donmai.us/360x360/" + f"{7:032x}.jpg")
             self.assertEqual(preview["url"], (cache / "wallpick" / "previews" / "danbooru_7-preview.jpg").as_uri())
@@ -633,7 +638,7 @@ class ActionsTest(unittest.TestCase):
              redirect_stdout(output), actions.action_lock():
             status = actions.main(["search", "--", "anime", "2", "bleach", "-chibi"])
         self.assertEqual(status, 0)
-        search.assert_called_once_with("anime", ["bleach", "-chibi"], 2, shuffled=False)
+        search.assert_called_once_with("anime", ["bleach", "-chibi"], 2, shuffled=False, partial=None)
 
     def test_cli_passes_negative_tags_as_data(self):
         output = io.StringIO()
@@ -1155,6 +1160,100 @@ class ActionsTest(unittest.TestCase):
         with patch.object(actions, "fetch_json", return_value={"data": [], "meta": {"last_page": 3}}) as fetch:
             self.assertTrue(actions.search("general", ["rain"], 5, shuffled=True)["more"])
         self.assertIn("sorting=random", fetch.call_args.args[0])
+
+    def test_fast_boards_are_listed_before_the_slow_one_answers(self):
+        shared = "f" * 32
+        shown = threading.Event()
+
+        def fake_json(url):
+            if "post" not in url.split("?")[0]:
+                return []
+            if "konachan" in url:
+                return [self.konachan_post(index, md5=shared if index == 3 else f"{index:032x}") for index in (1, 2, 3)]
+            if "danbooru" in url:
+                self.assertTrue(shown.wait(5), "The other boards must not wait for Danbooru")
+                return [self.danbooru_post(8, md5=shared), self.danbooru_post(9)]
+            return []
+
+        partial = []
+
+        def show(data):
+            partial.append(data)
+            shown.set()
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json), \
+             patch.object(actions, "cache_previews", return_value=set()):
+            found = actions.search("anime", [], partial=show)
+        self.assertTrue(partial[0]["partial"])
+        self.assertEqual([result["id"] for result in partial[0]["results"]], ["1", "2", "3"])
+        # Danbooru's copy of a listed image is dropped, not the listed one.
+        self.assertEqual([result["id"] for result in found["results"]], ["1", "2", "9", "3"])
+        self.assertNotIn("partial", found)
+
+    def test_tag_lookups_are_shared_and_a_failure_is_retried(self):
+        calls = []
+
+        def fake_json(url):
+            calls.append(url)
+            if len(calls) == 1:
+                raise actions.ActionError("down")
+            time.sleep(0.05)
+            return [{"name": "emilia", "count": 5, "type": 4}]
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json):
+            with self.assertRaises(actions.ActionError):
+                actions.tag_lookup("konachan.net", "emilia")
+            early = actions.tag_lookup.start("konachan.net", "emilia")
+            self.assertEqual(actions.tag_lookup("konachan.net", "emilia"), (("emilia", 5, False),))
+            self.assertTrue(early.done())
+        self.assertEqual(len(calls), 2)
+
+    def test_remote_answers_are_reused_only_while_fresh(self):
+        answers = iter(range(10))
+        with patch.object(webcache, "enabled", True), patch.object(webcache, "KEEP", 4):
+            self.assertEqual(webcache.cached("a", 60, lambda: next(answers)), 0)
+            self.assertEqual(webcache.cached("a", 60, lambda: next(answers)), 0)
+            self.assertEqual(webcache.cached("a", 0, lambda: next(answers)), 1)
+            for key in "bcdefg":
+                webcache.cached(key, 60, lambda: key)
+            self.assertLessEqual(len(list(webcache.directory().iterdir())), 4)
+        self.assertEqual(webcache.cached("a", 60, lambda: next(answers)), 2)
+
+    def test_scan_reads_only_changed_files(self):
+        folder = self.root / "Pictures" / "random_konachan"
+        first, second = self.image(folder / "a.png"), self.image(folder / "b.png", (200, 90))
+        self.image(self.root / "Pictures" / "favorite" / "f.png")
+        self.addCleanup(setattr, backend, "known_files", None)
+        before = backend.scan_with_memory()
+        self.assertTrue(before["missingThumbs"])
+        with patch.object(backend, "digest", side_effect=AssertionError("read again")), \
+             patch.object(backend, "dimensions", side_effect=AssertionError("read again")):
+            self.assertEqual(backend.scan_with_memory(), before)
+        self.image(second, (300, 90))
+        os.utime(second, (1, 1))
+        items = {item["name"]: item for item in backend.scan_with_memory()["sources"]["anime"]["items"]}
+        self.assertEqual((items["b.png"]["width"], items["a.png"]["favorite"]), (300, True))
+        first.unlink()
+        backend.scan_with_memory()
+        self.assertNotIn(str(first), json.loads((backend.cache_dir() / "files.json").read_text()))
+
+    def test_gallery_thumbnails_cover_the_card_and_follow_the_file(self):
+        path = self.image(self.root / "Pictures" / "random_konachan" / "a.png", (3000, 1000))
+        (path.parent / "damaged.png").write_bytes(b"no")
+        with redirect_stderr(io.StringIO()), patch.object(os, "nice"):
+            self.assertEqual(backend.make_thumbs(), {"made": 1})
+            self.assertEqual(backend.make_thumbs(), {"made": 0})
+            items = {item["name"]: item["thumb"] for item in backend.scan()["sources"]["anime"]["items"]}
+            self.assertEqual(items["damaged.png"], "")
+            self.assertFalse(backend.scan()["missingThumbs"], "A damaged file is tried once")
+            thumb = next((backend.cache_dir() / "thumbs").glob("*.jpg"))
+            self.assertEqual(items["a.png"], thumb.as_uri())
+            with Image.open(thumb) as image:
+                self.assertEqual(image.size, (612, 204))
+            self.image(path, (400, 400))
+            os.utime(path, (1, 1))
+            self.assertEqual(backend.make_thumbs(), {"made": 1})
+        self.assertFalse(thumb.exists())
 
     def test_random_anime_passes_the_turn_when_a_board_has_nothing(self):
         asked = []

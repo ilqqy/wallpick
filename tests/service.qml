@@ -26,6 +26,7 @@ ShellRoot {
         function search(): void { service.search("anime", ["tag;literal", "-chibi"]) }
         function searchMore(): void { service.searchMore() }
         function shuffle(): void { service.search("anime", ["shuffled"], true) }
+        function searchPartial(): void { service.keepResults = 2; service.search("anime", ["partial"]) }
         function searchSparse(): void { service.search("anime", ["sparse"]) }
         function searchEmpty(): void { service.search("anime", ["empty"]) }
         function supersede(): void { service.search("anime", ["first"]); service.search("general", ["second"]) }

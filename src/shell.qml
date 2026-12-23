@@ -53,7 +53,7 @@ ShellRoot {
             return
         }
         cursorFallback.restart()
-        cursorQuery.exec([AppConfig.pythonCommand, AppConfig.backendPath, "cursor"])
+        cursorQuery.exec(["hyprctl", "cursorpos", "-j"])
     }
     // Let an outstanding query finish. Killing and immediately restarting it
     // lets the old exit callback resolve a newer open request on the wrong screen.
