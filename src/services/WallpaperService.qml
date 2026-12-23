@@ -29,6 +29,10 @@ Item {
     property var resultsWords: []
     property int resultsPage: 0
     property bool resultsMore: false
+    // Pages in a row that added nothing. Filters can empty a page while later
+    // ones still match, but a run of empty pages ends the list.
+    property int emptyPages: 0
+    readonly property int maxEmptyPages: 5
     property bool searching: false
     property string searchError: ""
     property var searchRequest: null
@@ -101,6 +105,7 @@ Item {
         resultsWords = words
         resultsPage = 0
         resultsMore = false
+        emptyPages = 0
         searchError = ""
         startSearch({ source: source, words: words, page: 1 })
         return true
@@ -270,7 +275,8 @@ Item {
             const added = parsed.results.filter(result => !seen.has(result.key) && seen.add(result.key))
             service.results = request.page === 1 ? added : service.results.concat(added)
             service.resultsPage = request.page
-            service.resultsMore = !!parsed.more && added.length > 0
+            service.emptyPages = added.length ? 0 : service.emptyPages + 1
+            service.resultsMore = !!parsed.more && service.emptyPages < service.maxEmptyPages
             service.searchError = ""
             service.searchFinished(true)
         }
@@ -319,7 +325,10 @@ Item {
             if (exitCode !== 0 && completedOperation.startsWith("random") && service.hasSeenCurrent)
                 service.currentUncertain = true
             if (exitCode === 0) {
-                service.message = completedOperation === "Apply" || completedOperation === "ApplyResult" ? "Wallpaper applied" :
+                let outcome = null
+                try { outcome = JSON.parse(service.actionOutput) } catch (exception) { outcome = null }
+                service.message = outcome && outcome.existing ? "Already in favorites" :
+                                  completedOperation === "Apply" || completedOperation === "ApplyResult" ? "Wallpaper applied" :
                                   completedOperation === "Favorite" || completedOperation === "FavoriteResult" ? "Added to favorites" :
                                   "Random wallpaper fetched and applied"
                 service.error = ""

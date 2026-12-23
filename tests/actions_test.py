@@ -141,12 +141,16 @@ class ActionsTest(unittest.TestCase):
 
     def test_favorite_current_copies_marker_and_is_newest(self):
         marker = self.image(self.root / "Pictures" / ".current-wallpaper" / "wallpaper.png")
-        older = self.image(self.root / "Pictures" / "favorite" / "older.png")
+        older = self.image(self.root / "Pictures" / "favorite" / "older.png", (100, 80))
         os.utime(older, (1, 1))
         first = actions.favorite_current()
+        again = actions.favorite_current()
+        self.assertEqual((again["path"], again.get("existing")), (first["path"], True))
+        self.assertEqual(Path(first["path"]).read_bytes(), marker.read_bytes())
+        self.image(marker, (321, 180))
         second = actions.favorite_current()
         self.assertNotEqual(first["path"], second["path"])
-        self.assertEqual(Path(first["path"]).read_bytes(), marker.read_bytes())
+        self.assertEqual(Path(second["path"]).read_bytes(), marker.read_bytes())
         self.assertGreater(Path(first["path"]).stat().st_mtime, older.stat().st_mtime)
 
     def test_favorite_current_rejects_missing_marker(self):
@@ -1060,6 +1064,79 @@ class ActionsTest(unittest.TestCase):
         keys = [item["key"] for item in found["results"]]
         self.assertEqual(keys, ["anime:konachan_1", "anime:danbooru_12"])
         self.assertTrue(all("_md5" not in item for item in found["results"]))
+
+    def test_interrupted_preview_download_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            whole, cut, failed = (directory / f"{name}.jpg" for name in ("whole", "cut", "failed"))
+            picture = self.jpeg_bytes((320, 180), (40, 180, 60))
+
+            def outputs(argv):
+                return [Path(argv[i + 1]) for i, value in enumerate(argv) if value == "--output"]
+
+            def timed_out(argv, _timeout):
+                first, second, _ = outputs(argv)
+                first.write_bytes(picture)
+                second.write_bytes(picture[:len(picture) // 2])
+                raise actions.ActionError("Timed out while running curl")
+
+            wanted = {path: "https://cdn.donmai.us/a.jpg" for path in (whole, cut, failed)}
+            with patch.object(actions, "require_command", return_value="curl"), \
+                 patch.object(actions, "run_process", side_effect=timed_out), redirect_stderr(io.StringIO()):
+                self.assertEqual(actions.cache_previews(wanted), {whole})
+            self.assertEqual(list(directory.iterdir()), [whole])
+
+            def killed(argv, _timeout):
+                outputs(argv)[0].write_bytes(picture[:100])
+                raise SystemExit(143)
+
+            with patch.object(actions, "require_command", return_value="curl"), \
+                 patch.object(actions, "run_process", side_effect=killed):
+                with self.assertRaises(SystemExit):
+                    actions.cache_previews({cut: "https://cdn.donmai.us/a.jpg"})
+            self.assertEqual(list(directory.iterdir()), [whole])
+
+    def test_terminated_action_unwinds_its_temporary_files(self):
+        script = ("import runpy, sys, actions, backend, os, signal\n"
+                  "from pathlib import Path\n"
+                  "def scan(*_):\n"
+                  "    try: os.kill(os.getpid(), signal.SIGTERM)\n"
+                  "    finally: print('cleaned', flush=True)\n"
+                  "backend.pictures_dir = scan\n"
+                  "sys.argv = ['actions.py', 'favorite-current']\n"
+                  "runpy.run_path(actions.__file__, run_name='__main__')\n")
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20,
+                                env={**os.environ, "PYTHONPATH": str(Path(actions.__file__).parent),
+                                     "XDG_RUNTIME_DIR": str(self.root)})
+        self.assertEqual((result.returncode, result.stdout.strip()), (143, "cleaned"), result.stderr)
+
+    def test_colon_belongs_to_a_tag_unless_it_is_a_search_filter(self):
+        for word in ("re:zero", "nier:automata", "emilia"):
+            self.assertTrue(actions.plain_word(word), word)
+        for word in ("score:>50", "rating:safe", "Order:score", "mik*"):
+            self.assertFalse(actions.plain_word(word), word)
+        tags = [{"name": "re:zero_kara_hajimeru_isekai_seikatsu", "count": 900, "type": 3},
+                {"name": "emilia_(re:zero)", "count": 400, "type": 4}]
+        actions.tag_lookup.cache_clear()
+        with patch.object(actions, "fetch_json",
+                          side_effect=lambda url: tags if "name=re%3Azero" in url else []):
+            self.assertEqual(actions.resolve_tags("konachan.net", ["re:zero"]),
+                             ["re:zero_kara_hajimeru_isekai_seikatsu"])
+        actions.tag_lookup.cache_clear()
+
+    def test_every_matching_danbooru_post_is_listed(self):
+        posts = [self.danbooru_post(100 + i) for i in range(actions.DANBOORU_SEARCH_LIMIT)]
+        with patch.object(actions, "fetch_json", side_effect=lambda url: posts if "/posts.json" in url else []):
+            results, more = actions.booru_page(actions.DANBOORU, "g", "anime", [], (1920, 1080), 1)
+        self.assertEqual((len(results), more), (actions.DANBOORU_SEARCH_LIMIT, True))
+
+    def test_favoriting_the_same_image_twice_keeps_one_copy(self):
+        saved = self.image(self.root / "Pictures" / "random_konachan" / "a.png")
+        first = backend.favorite_selected(str(saved))
+        for path in (str(saved), first["path"]):
+            again = backend.favorite_selected(path)
+            self.assertEqual((again["path"], again.get("existing")), (first["path"], True))
+        self.assertEqual(len(list((self.root / "Pictures" / "favorite").iterdir())), 1)
 
     def test_random_workshop_retries_unusable_scenes_but_not_login_errors(self):
         attempts = []

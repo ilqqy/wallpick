@@ -138,12 +138,31 @@ def add_workshop_items(source: dict) -> None:
         source["items"] = sorted(source["items"] + pending, key=lambda item: item["mtime"], reverse=True)
 
 
+def saved_favorite(path: Path) -> Path | None:
+    """The favorite holding the same image, so favoriting twice adds no copy."""
+    size = path.stat().st_size
+    wanted = None
+    for favorite in images(pictures_dir() / FOLDERS["favorites"]):
+        try:
+            if favorite.stat().st_size != size:
+                continue
+            wanted = wanted or digest(path)
+            if digest(favorite) == wanted:
+                return favorite
+        except OSError:
+            continue
+    return None
+
+
 def favorite_selected(raw_path: str) -> dict:
     path = Path(raw_path).expanduser().resolve(strict=True)
     root = pictures_dir().resolve()
     permitted = [root / name for name in FOLDERS.values()]
     if path.suffix.lower() not in EXTENSIONS or not any(path.is_relative_to(folder) for folder in permitted):
         raise ValueError("Selected image is outside the configured wallpaper folders")
+    saved = saved_favorite(path)
+    if saved:
+        return {"path": str(saved), "name": saved.name, "existing": True}
     destination = root / FOLDERS["favorites"]
     destination.mkdir(parents=True, exist_ok=True)
     candidate = destination / f"favorite_{int(time.time())}{path.suffix.lower()}"

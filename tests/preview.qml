@@ -22,6 +22,8 @@ ShellRoot {
         property string searchError: ""
         property string searched: ""
         property string resultAction: ""
+        property int moreRequests: 0
+        property var linked: []
         property var previewCache: ({})
         signal actionFinished(string operation, bool success)
         signal searchFinished(bool success)
@@ -34,14 +36,14 @@ ShellRoot {
             searched = source + ":" + words.join(" ")
             resultsSource = source
             resultsWords = words
-            results = [
+            results = linked.length ? linked : [
                 {key: source + ":1", id: "1", stem: "konachan_1", source: source, name: "Remote one", url: "", preview: "", full: "https://konachan.net/image/1.png"},
                 {key: source + ":2", id: "2", stem: "konachan_2", source: source, name: "Saved two", url: "", preview: "", full: "https://konachan.net/image/2.png"}
             ]
             searchFinished(true)
             return true
         }
-        function searchMore() { return false }
+        function searchMore() { moreRequests++; resultsMore = false; return true }
         function clearSearch() { results = []; resultsSource = "" }
         function applyResult(result) { resultAction = "apply:" + result.key; return true }
         function favoriteResult(result) { resultAction = "favorite:" + result.key; return true }
@@ -71,6 +73,20 @@ ShellRoot {
                 {path: "/saved/konachan_2.png", url: "", name: "konachan_2.png", applied: true}
             ]}}, current: null}
             popup.searchFor("anime", "bleach -chibi")
+        }
+        // Results whose previews load over HTTP, with another page to fetch.
+        function linkedResults(base: string): void {
+            service.linked = [1, 2].map(i => ({key: "general:" + i, id: String(i), stem: "w_" + i, source: "general",
+                name: "Linked " + i, url: "", preview: base + "/" + i + ".png", full: base + "/" + i + ".png"}))
+            service.resultsMore = true
+            popup.searchFor("general", "x")
+        }
+        function moreRequests(): int { return service.moreRequests }
+        function shortcut(key: int, scanCode: int): int { return popup.shortcutFor(key, scanCode) }
+        function menuMove(step: int): void { popup.moveInSourceMenu(step) }
+        function menuActivate(): void { popup.activateSourceMenu() }
+        function menuState(): string {
+            return JSON.stringify({open: popup.sourceMenuOpen, index: popup.menuIndex, mode: popup.fetchMode})
         }
         function closeResults(): void { popup.closeResults(false) }
         function selectIndex(index: int): void { popup.selectIndex(index) }

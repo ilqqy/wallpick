@@ -30,11 +30,10 @@ ShellRoot {
         let screen = targetScreen()
         try {
             const cursor = JSON.parse(output)
-            const monitor = Hyprland.monitors.values.find(m => cursor.x >= m.x && cursor.x < m.x + m.width && cursor.y >= m.y && cursor.y < m.y + m.height)
-            if (monitor) {
-                const match = Quickshell.screens.find(s => s.name === monitor.name)
-                if (match) screen = match
-            }
+            // Screens use the cursor's logical layout coordinates. Hyprland's
+            // monitor sizes ignore rotation and scale, and load asynchronously.
+            const match = Quickshell.screens.find(s => cursor.x >= s.x && cursor.x < s.x + s.width && cursor.y >= s.y && cursor.y < s.y + s.height)
+            if (match) screen = match
         } catch (error) { /* Use the focused monitor if the cursor query fails. */ }
         popup.screen = screen
         openRequested = false

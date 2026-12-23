@@ -35,11 +35,11 @@ The screenshot uses original sample wallpapers created for this project.
 
 ## How it works
 
-Select a wallpaper in the gallery to update the large preview. **Apply wallpaper** sets it on your desktop. Selection alone never changes your wallpaper.
+Select a wallpaper in the gallery to update the large preview. **Apply** sets it on your desktop. Selection alone never changes your wallpaper. **Favorite** keeps one copy of each image, however often you press it.
 
-To find something specific, choose **Anime**, **Non-anime**, or **Gooner**, type tags such as `bleach`, `rezero emilia -chibi`, or `dark forest`, and press **Search** or Enter. The gallery then shows matching wallpapers from that source (Anime lists the best-rated first, Non-anime the most relevant) and loads more as you near the end. **Anime** searches Konachan plus safe landscape wallpapers from yande.re and Danbooru, alternating between the three sites; **Non-anime** searches Wallhaven. Random in Anime still uses Konachan alone. Each result's name says where it came from, and a site that is down only drops its own results. Words that together name one tag are searched as that tag, so `jujutsu kaisen` finds `jujutsu_kaisen` and `gojo satoru` finds `gojou_satoru`. Nothing is downloaded until you press **Apply wallpaper** or **Favorite** on the one you picked. It is saved in the source folder as `konachan_<id>`, `yandere_<id>`, `danbooru_<id>` or `wallhaven_<id>`, so applying it again reuses the file. **Back to …** below the gallery, or any source card, leaves the results.
+To find something specific, pick **Anime**, **Non-anime**, **Gooner** or **Workshop** in the menu inside the search field, type tags such as `bleach`, `rezero emilia -chibi`, or `dark forest`, and press **Search** or Enter. The gallery then shows matching wallpapers from that source (Anime lists the best-rated first, Non-anime the most relevant) and loads more as you near the end. **Anime** searches Konachan plus safe landscape wallpapers from yande.re and Danbooru, alternating between the three sites; **Non-anime** searches Wallhaven. Random in Anime still uses Konachan alone. Each result's name says where it came from, and a site that is down only drops its own results. Words that together name one tag are searched as that tag, so `jujutsu kaisen` finds `jujutsu_kaisen` and `gojo satoru` finds `gojou_satoru`. Tags with a colon, such as `re:zero`, work too. Nothing is downloaded until you press **Apply** or **Favorite** on the one you picked. It is saved in the source folder as `konachan_<id>`, `yandere_<id>`, `danbooru_<id>` or `wallhaven_<id>`, so applying it again reuses the file. **Back** on the preview, or the **Recent** and **Favorites** tabs, leaves the results.
 
-**Random** sits beside the search field and stays separate from search. It downloads a random wallpaper matching the tags and applies it immediately. Each source card also has a circular shuffle control: in **Recent** and **Favorites** it picks a saved image to preview, and in the remote sources it works like Random. Gooner is a separate questionable-rating mode and stays out of Recent.
+**Random** sits beside the search field and stays separate from search. It downloads a random wallpaper matching the tags and applies it immediately. The **R** key does the same for a remote source; in **Recent** and **Favorites** it only picks a saved image to preview. Gooner is a separate questionable-rating mode and stays out of Recent.
 
 ### Steam Workshop
 
@@ -53,8 +53,8 @@ The still is saved as `workshop_<id>.jpg` (or `.png` if it has transparency). Se
 
 Wallpapers reach Wallpick in two ways:
 
-- **Subscriptions.** Scene and video wallpapers you subscribed to in the Steam client show up in the Workshop card without any setup. This includes extra Steam library folders and Flatpak Steam. Steam only downloads subscriptions when Wallpaper Engine is installed. Wallpick reads these files and never changes them.
-- **Search and Random.** Anything else is downloaded with the bundled `steamcmd` when you press **Apply wallpaper**, **Favorite** or **Random**. Steam only allows this for an account that owns Wallpaper Engine. Sign in once in a terminal:
+- **Subscriptions.** Scene and video wallpapers you subscribed to in the Steam client are listed in the Workshop folder without any setup; the popup opens that folder after a Workshop **Random**. This includes extra Steam library folders and Flatpak Steam. Steam only downloads subscriptions when Wallpaper Engine is installed. Wallpick reads these files and never changes them.
+- **Search and Random.** Anything else is downloaded with the bundled `steamcmd` when you press **Apply**, **Favorite** or **Random**. Steam only allows this for an account that owns Wallpaper Engine. Sign in once in a terminal:
 
   ```sh
   wallpick steam-login your_account_name
@@ -132,7 +132,7 @@ wallpick steam-login your_account_name
 
 The `random-*` commands send requests to the running UI; `apply`, `favorite`, and `fetch` run the bundled backend directly. Remote Random actions apply immediately.
 
-In the popup: **Esc** closes, **Left/Right** and **Home/End** browse, **Enter** applies once the preview has loaded, **F** favorites, and **R** runs Random for the selected source. In the search field, Enter lists the results and moves focus to the gallery, so you can browse with the arrow keys and press Enter to apply. The carousel also supports dragging and the mouse wheel.
+In the popup: **Esc** closes, **Left/Right** and **Home/End** browse, **Enter** applies once the preview has loaded, **F** favorites, **R** runs Random for the selected source, and **/** focuses the search field. These keys also work on a Russian layout. In the source menu, **Up/Down** choose and **Enter** selects. In the search field, Enter lists the results and moves focus to the gallery, so you can browse with the arrow keys and press Enter to apply. The carousel also supports dragging and the mouse wheel.
 
 For a future Waybar binding, use the installed `wallpick toggle` command. You can map other clicks to `wallpick random-anime` or `wallpick favorite`. The repository does not modify Waybar.
 

@@ -18,8 +18,11 @@ ShellRoot {
         target: "wallpick-test"
         function refresh(): void { service.refresh() }
         function randomAnime(): void { service.random("randomanime", ["tag;literal", "-chibi"]) }
+        function favorite(path: string): void { service.favoriteSelected(path) }
         function search(): void { service.search("anime", ["tag;literal", "-chibi"]) }
         function searchMore(): void { service.searchMore() }
+        function searchSparse(): void { service.search("anime", ["sparse"]) }
+        function searchEmpty(): void { service.search("anime", ["empty"]) }
         function supersede(): void { service.search("anime", ["first"]); service.search("general", ["second"]) }
         function clearSearch(): void { service.clearSearch() }
         function preview(id: string): void { service.fetchPreview(shell.previewResult(id)) }
@@ -64,7 +67,7 @@ ShellRoot {
         }
         function state(): string {
             return JSON.stringify({ busy: service.busy, scanning: service.scanning,
-                error: service.error, uncertain: service.currentUncertain, catalog: service.catalog })
+                error: service.error, message: service.message, uncertain: service.currentUncertain, catalog: service.catalog })
         }
     }
 }

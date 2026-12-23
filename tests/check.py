@@ -5,7 +5,9 @@ Run inside nix develop: python3 tests/check.py
 No live wallpaper commands or user folders are changed.
 """
 import json
+import http.server
 import struct
+import threading
 import zlib
 import importlib.util
 from unittest.mock import patch
@@ -108,6 +110,12 @@ if sys.argv[1] == 'search':
     source, page = sys.argv[3], int(sys.argv[4])
     if sys.argv[5:] == ['first']:
         time.sleep(1)
+    if sys.argv[5:] in (['sparse'], ['empty']):
+        # Filters can leave a page empty although later pages still match.
+        hit = sys.argv[5] == 'sparse' and page == 3
+        print(json.dumps({'source': source, 'page': page, 'more': not hit,
+                          'results': [{'key': f'{source}:hit', 'id': '1'}] if hit else []}))
+        raise SystemExit(0)
     # Page 2 repeats one result from page 1, as remote sources sometimes do.
     ids = range((page - 1) * 3, page * 3 + (1 if page == 1 else 0))
     print(json.dumps({'source': source, 'page': page, 'more': page < 2,
@@ -171,6 +179,11 @@ marker.write_bytes(image.read_bytes())
             assert not recovered["error"] and not recovered["uncertain"]
             print("PASS: asynchronous failure, persistent error, last-known current, literal argv, recovery")
 
+            for expected in ("Added to favorites", "Already in favorites"):
+                ipc("favorite", str(anime / "new.jpg"))
+                wait_for(state, lambda s: not s["busy"] and s["message"] == expected)
+            print("PASS: favoriting twice reports the existing favorite")
+
             def search_state():
                 return json.loads(ipc("searchState"))
             ipc("search")
@@ -182,6 +195,19 @@ marker.write_bytes(image.read_bytes())
             ipc("searchMore")
             more = wait_for(search_state, lambda s: not s["searching"] and s["page"] == 2)
             assert more["keys"] == [f"anime:{i}" for i in range(6)] and not more["more"], more
+            ipc("searchSparse")
+            for page in (1, 2):
+                empty = wait_for(search_state, lambda s: not s["searching"] and s["page"] == page)
+                assert empty["more"] and not empty["keys"], empty
+                ipc("searchMore")
+            sparse = wait_for(search_state, lambda s: not s["searching"] and s["page"] == 3)
+            assert sparse["keys"] == ["anime:hit"] and not sparse["more"], sparse
+            ipc("searchEmpty")
+            for page in range(1, 6):
+                last = wait_for(search_state, lambda s: not s["searching"] and s["page"] == page)
+                ipc("searchMore")
+            assert not last["more"], "A run of empty pages must end the search"
+            print("PASS: empty filtered pages do not end a search, a run of them does")
             ipc("supersede")
             latest = wait_for(search_state, lambda s: not s["searching"] and s["source"] == "general", seconds=15)
             assert latest["keys"] == ["general:0", "general:1", "general:2", "general:3"], latest
@@ -290,6 +316,46 @@ marker.write_bytes(image.read_bytes())
             closed = preview_state()
             assert not closed["showing"] and closed["source"] == "favorites", closed
             print("PASS: leaving results returns to the previous collection")
+
+            hits = {}
+            class Previews(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    hits[self.path] = hits.get(self.path, 0) + 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(valid.stat().st_size))
+                    self.end_headers()
+                    self.wfile.write(valid.read_bytes())
+
+                def log_message(self, *_):
+                    pass
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Previews)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            preview_ipc("linkedResults", base)
+            wait_for(preview_state, lambda s: s["displayed"] == base + "/1.png")
+            wait_for(lambda: dict(hits), lambda h: "/2.png" in h)
+            time.sleep(0.3)
+            preview_ipc("selectIndex", "1")
+            wait_for(preview_state, lambda s: s["displayed"] == base + "/2.png" and s["ready"])
+            assert hits == {"/1.png": 1, "/2.png": 1}, f"Prefetched previews were downloaded again: {hits}"
+            assert preview_ipc("moreRequests").strip() == "1", "A short page must load the next one by itself"
+            server.shutdown()
+            print("PASS: neighbour previews are reused, a short result page loads the next")
+
+            preview_ipc("closeResults")
+            f, r, slash, period, cyrillic_a, cyrillic_ka = 0x46, 0x52, 0x2F, 0x2E, 0x410, 0x41A
+            for key, code, expected in [(f, 41, f), (r, 27, r), (slash, 61, slash), (cyrillic_a, 41, f),
+                                        (cyrillic_ka, 27, r), (period, 61, slash), (period, 60, 0), (0x47, 41, 0)]:
+                assert int(preview_ipc("shortcut", str(key), str(code))) == expected, (hex(key), code)
+
+            def menu():
+                return json.loads(preview_ipc("menuState"))
+            preview_ipc("menuActivate")
+            assert menu()["open"] and menu()["mode"] == "randomwall" and menu()["index"] == 1, menu()
+            preview_ipc("menuMove", "1")
+            preview_ipc("menuActivate")
+            assert menu() == {"open": False, "index": 2, "mode": "randomgooner"}, menu()
+            print("PASS: shortcuts work on a Russian layout, the source menu works from the keyboard")
         except Exception:
             log.flush()
             log.seek(0)

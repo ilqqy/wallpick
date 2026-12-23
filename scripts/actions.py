@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -56,7 +57,8 @@ BOORUS = {
     DANBOORU: {"kind": "danbooru", "label": "Danbooru", "prefix": "danbooru", "files": "donmai.us",
                "landscape": True, "proxy": True},
 }
-PREVIEW_CACHE_KEEP = 600
+# Enough for about 16 result pages, so cards already in the gallery keep theirs.
+PREVIEW_CACHE_KEEP = 1200
 PREVIEW_PRECACHE_COUNT = 12
 MAX_PREVIEW_BYTES = 8 * 1024 * 1024
 # The boards each searchable source lists, with that board's rating filter.
@@ -76,6 +78,14 @@ WORKSHOP_RANDOM_PAGES = 10
 STEAMCMD_TIMEOUT = 540
 STEAM_LOGIN_HINT = "run “wallpick steam-login” in a terminal"
 LANDSCAPE_RATIO = 1.3
+# Prefixes that make "name:value" a search filter rather than part of a tag
+# such as "re:zero" or "nier:automata".
+METATAGS = frozenset({
+    "age", "approver", "child", "commenter", "date", "deleted", "embedded", "fav", "favcount", "favgroup",
+    "filesize", "filetype", "height", "holds", "id", "is", "has", "limit", "md5", "mpixels", "noter", "order",
+    "ordfav", "ordpool", "parent", "pending", "pixiv", "pixiv_id", "pool", "rating", "ratio", "score", "search",
+    "source", "status", "sub", "tagcount", "unlocked", "user", "vote", "width",
+})
 # Consecutive words are tried as one tag first ("jujutsu kaisen"), up to this many.
 MAX_PHRASE_WORDS = 3
 TAG_LOOKUP_LIMIT = 100
@@ -311,6 +321,9 @@ def current_marker() -> Path:
 def favorite_current() -> dict:
     source = current_marker()
     extension, _ = validate_image(source)
+    saved = backend.saved_favorite(source)
+    if saved:
+        return {"path": str(saved), "name": saved.name, "existing": True}
     directory = backend.pictures_dir() / backend.FOLDERS["favorites"]
     directory.mkdir(parents=True, exist_ok=True)
     stamp = int(time.time())
@@ -369,19 +382,43 @@ def prune_preview_cache(directory: Path) -> None:
         pass
 
 
+def decodes(path: Path) -> bool:
+    try:
+        with Image.open(path) as image:
+            image.load()
+        return True
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+
+
 def cache_previews(wanted: dict[Path, str]) -> set[Path]:
     """Download remote previews to local paths in one curl run; returns the
-    paths that are present afterwards. A failed preview is simply missing."""
+    paths that are present afterwards. A failed preview is simply missing.
+
+    A newer search or selection stops this process mid-download, so files are
+    fetched under temporary names and only renamed once they are complete."""
     missing = {path: url for path, url in wanted.items() if not (path.is_file() and path.stat().st_size)}
     if missing:
         argv = curl_base() + ["--parallel", "--parallel-max", "8", "--remove-on-error",
                               "--max-time", "40", "--max-filesize", str(MAX_PREVIEW_BYTES)]
+        token = secrets.token_hex(8)
+        partial = {path: path.with_name(f".{path.name}.{token}.part") for path in missing}
         for path, url in missing.items():
-            argv += ["--output", str(path), url]
+            argv += ["--output", str(partial[path]), url]
         try:
-            run_process(argv, 45)
-        except ActionError as error:
-            print(f"wallpick: {error}", file=sys.stderr)
+            finished = True
+            try:
+                # curl itself removes the files of failed transfers.
+                run_process(argv, 45)
+            except ActionError as error:
+                finished = False
+                print(f"wallpick: {error}", file=sys.stderr)
+            for path, part in partial.items():
+                if part.is_file() and part.stat().st_size and (finished or decodes(part)):
+                    os.replace(part, path)
+        finally:
+            for part in partial.values():
+                part.unlink(missing_ok=True)
     present = set()
     for path in wanted:
         try:
@@ -638,7 +675,11 @@ def resolve_phrase(site: str, words: list[str]) -> tuple[str, int] | None:
 
 
 def plain_word(word: str) -> bool:
-    return not any(symbol in word for symbol in ":*<>=")
+    """False for wildcards and search filters ("score:>50"), which are sent as typed."""
+    if any(symbol in word for symbol in "*<>="):
+        return False
+    prefix, colon, _ = word.partition(":")
+    return not colon or prefix.lower() not in METATAGS
 
 
 def resolve_counted(site: str, words: list[str]) -> list[tuple[str, int | None]]:
@@ -947,7 +988,8 @@ def booru_page(site: str, rating: str, source: str, words: list[str],
     clean = [post for post in matched if is_clean_post(post, blocked, single_franchise=single_franchise)]
     # Only fall back to crossovers/comics when every post on the page was filtered out.
     chosen = clean if clean else matched
-    return convert_posts(chosen, convert)[:SEARCH_LIMIT], more
+    # Every match is returned: the next page starts after all of these posts.
+    return convert_posts(chosen, convert), more
 
 
 def wallhaven_result(post: object) -> dict:
@@ -1493,5 +1535,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def stop(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    # The UI cancels actions with SIGTERM; unwinding removes temporary files.
+    signal.signal(signal.SIGTERM, stop)
     raise SystemExit(main())

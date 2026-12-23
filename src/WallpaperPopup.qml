@@ -26,6 +26,7 @@ PanelWindow {
     readonly property bool previewReady: heroImage.status === Image.Ready && displayUrl === selectedUrl && !!selectedUrl
     property string fetchMode: "randomanime"
     property bool sourceMenuOpen: false
+    property int menuIndex: 0
     readonly property var libraryTabs: AppConfig.sourceInfo.filter(source => !source.command)
     readonly property var searchSources: AppConfig.sourceInfo.filter(source => !!source.command)
     readonly property string fetchSourceKey: sourceForCommand(fetchMode) || "anime"
@@ -129,6 +130,29 @@ PanelWindow {
             query.forceActiveFocus()
         }
     }
+    function toggleSourceMenu() {
+        menuIndex = Math.max(0, searchSources.findIndex(source => source.command === fetchMode))
+        sourceMenuOpen = !sourceMenuOpen
+    }
+    function moveInSourceMenu(step) {
+        if (!sourceMenuOpen) toggleSourceMenu()
+        else menuIndex = Math.max(0, Math.min(searchSources.length - 1, menuIndex + step))
+    }
+    function activateSourceMenu() {
+        if (sourceMenuOpen) selectSearchSource(searchSources[menuIndex].command)
+        else toggleSourceMenu()
+    }
+    // Letter shortcuts follow the Latin letter, or the physical key when the
+    // active layout (such as Russian) types something else there. X11/Wayland
+    // key codes: F 41, R 27, / 61.
+    function shortcutFor(key, scanCode) {
+        if (key === Qt.Key_F || key === Qt.Key_R || key === Qt.Key_Slash) return key
+        const nonLatin = key > 0xff && key < 0x01000000
+        if (nonLatin && scanCode === 41) return Qt.Key_F
+        if (nonLatin && scanCode === 27) return Qt.Key_R
+        if (key === Qt.Key_Period && scanCode === 61) return Qt.Key_Slash
+        return 0
+    }
     function closeResults(viaKeyboard) { chooseSource(sourceBeforeResults, viaKeyboard) }
     function selectIndex(index) { gallery.goTo(index) }
     function words() {
@@ -228,7 +252,10 @@ PanelWindow {
                 window.previewError = "The full preview could not be loaded"
         }
         function onSearchFinished(success) {
-            if (!success || !window.focusResults) return
+            if (!success) return
+            // A page can come back nearly empty; keep going until the strip is full.
+            Qt.callLater(window.loadMoreIfNeeded)
+            if (!window.focusResults || (!gallery.count && window.service.resultsMore)) return
             window.focusResults = false
             if (gallery.count && (!query.activeFocus || query.text.trim() === window.searchedText)) {
                 gallery.pointerFocus = !query.activeFocus
@@ -282,17 +309,24 @@ PanelWindow {
     }
 
     // Warm Qt's image cache for neighbouring remote previews (e.g. slow yande.re hosts).
+    // Qt drops a large image as soon as nothing shows it, so each slot keeps its
+    // item while it is within one step back and two ahead of the selection;
+    // the hero then takes the picture over instead of downloading it again.
     Repeater {
-        model: window.opened && window.showingResults ? [1, 2, -1] : []
+        model: window.opened && window.showingResults ? 4 : 0
         delegate: Image {
             readonly property var neighbor: {
-                const idx = gallery.activeIndex + modelData
+                const first = gallery.activeIndex - 1
+                const idx = first + ((index - first) % 4 + 4) % 4
                 return idx >= 0 && idx < window.galleryItems.length ? window.galleryItems[idx] : null
             }
             visible: false
             asynchronous: true
             sourceSize.width: 1600
             sourceSize.height: 900
+            // Part of Qt's cache key: it must match heroImage or the hero
+            // downloads the same picture again.
+            fillMode: Image.PreserveAspectCrop
             source: neighbor && neighbor.remote && !neighbor.previewFetch && neighbor.preview
                 ? neighbor.preview : ""
         }
@@ -333,9 +367,10 @@ PanelWindow {
         Keys.onEnterPressed: event => { if (!query.activeFocus) window.apply(); else event.accepted = false }
         Keys.onPressed: event => {
             if (query.activeFocus) return
-            if (event.key === Qt.Key_F) { window.favorite(); event.accepted = true }
-            else if (event.key === Qt.Key_R) { window.randomFromSource(window.sourceKey, true); event.accepted = true }
-            else if (event.key === Qt.Key_Slash) { query.forceActiveFocus(); event.accepted = true }
+            const key = window.shortcutFor(event.key, event.nativeScanCode)
+            if (key === Qt.Key_F) { window.favorite(); event.accepted = true }
+            else if (key === Qt.Key_R) { window.randomFromSource(window.sourceKey, true); event.accepted = true }
+            else if (key === Qt.Key_Slash) { query.forceActiveFocus(); event.accepted = true }
         }
 
         Item {
@@ -615,11 +650,16 @@ PanelWindow {
                         activeFocusOnTab: true
                         Accessible.role: Accessible.ComboBox
                         Accessible.name: "Search source: " + window.fetchSourceName
-                        Accessible.onPressAction: window.sourceMenuOpen = !window.sourceMenuOpen
-                        onActiveFocusChanged: if (!activeFocus) pointerFocus = false
-                        Keys.onReturnPressed: event => { window.sourceMenuOpen = !window.sourceMenuOpen; event.accepted = true }
-                        Keys.onEnterPressed: event => { window.sourceMenuOpen = !window.sourceMenuOpen; event.accepted = true }
-                        Keys.onSpacePressed: event => { window.sourceMenuOpen = !window.sourceMenuOpen; event.accepted = true }
+                        Accessible.onPressAction: { forceActiveFocus(); window.toggleSourceMenu() }
+                        onActiveFocusChanged: if (!activeFocus) { pointerFocus = false; window.sourceMenuOpen = false }
+                        Keys.onReturnPressed: event => { window.activateSourceMenu(); event.accepted = true }
+                        Keys.onEnterPressed: event => { window.activateSourceMenu(); event.accepted = true }
+                        Keys.onSpacePressed: event => { window.activateSourceMenu(); event.accepted = true }
+                        Keys.onUpPressed: event => { window.moveInSourceMenu(-1); event.accepted = true }
+                        Keys.onDownPressed: event => { window.moveInSourceMenu(1); event.accepted = true }
+                        // The gallery stays still while the menu is open.
+                        Keys.onLeftPressed: event => { event.accepted = window.sourceMenuOpen }
+                        Keys.onRightPressed: event => { event.accepted = window.sourceMenuOpen }
 
                         Rectangle {
                             anchors.fill: parent
@@ -662,7 +702,7 @@ PanelWindow {
                             onClicked: {
                                 sourcePicker.pointerFocus = true
                                 sourcePicker.forceActiveFocus()
-                                window.sourceMenuOpen = !window.sourceMenuOpen
+                                window.toggleSourceMenu()
                             }
                         }
                     }
@@ -898,7 +938,7 @@ PanelWindow {
                             width: menuColumn.width
                             height: 30
                             radius: 7
-                            color: itemArea.containsMouse ? Theme.panelRaised
+                            color: index === window.menuIndex ? Theme.panelRaised
                                  : active ? Theme.panel : "transparent"
                             Behavior on color { ColorAnimation { duration: AppConfig.reducedMotion ? 0 : 100 } }
 
@@ -936,6 +976,7 @@ PanelWindow {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
+                                onEntered: window.menuIndex = index
                                 onClicked: window.selectSearchSource(modelData.command)
                             }
                         }
