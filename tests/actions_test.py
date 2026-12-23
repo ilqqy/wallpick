@@ -35,6 +35,7 @@ class ActionsTest(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.root / "cache"),
             # Keep the user's real Steam folders and steamcmd login out of tests.
             "XDG_DATA_HOME": str(self.root / "data"),
+            "XDG_STATE_HOME": str(self.root / "state"),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "WALLPICK_STEAM_DIR": str(self.root / "steam"),
             "WALLPICK_STEAM_USER": "",
@@ -205,19 +206,18 @@ class ActionsTest(unittest.TestCase):
 
         def fake_json(url):
             observed.append(url)
-            if "/tag.json" in url:
+            if "/tag.json" in url or "/tags.json" in url or "/tag_aliases.json" in url:
                 return []
             if "wallhaven.cc" in url:
                 return {"data": [{"path": "https://w.wallhaven.cc/full/a.png"}]}
-            return [{"file_url": "https://" + urlsplit_host(url) + "/image/a.png"}]
+            return [self.konachan_post(5, site=url.split("/")[2])]
 
-        def urlsplit_host(url):
-            return url.split("/")[2]
-
-        with patch.object(actions, "fetch_json", side_effect=fake_json):
-            anime, anime_source = actions.image_url("randomanime", ["emilia"], (100, 80))
-            wall, wall_source = actions.image_url("randomwall", ["forest"], (100, 80))
-            gooner, gooner_source = actions.image_url("randomgooner", ["miku"], (100, 80))
+        with patch.object(actions, "fetch_json", side_effect=fake_json), \
+             patch.object(actions.secrets, "randbelow", return_value=0):
+            anime, anime_source, anime_stem = actions.image_url("randomanime", ["emilia"], (100, 80))
+            wall, wall_source, _ = actions.image_url("randomwall", ["forest"], (100, 80))
+            gooner, gooner_source, _ = actions.image_url("randomgooner", ["miku"], (100, 80))
+        self.assertEqual(anime_stem, "konachan_5")
         self.assertEqual((anime_source, wall_source, gooner_source), ("anime", "general", "gooner"))
         self.assertIn("konachan.net", anime)
         self.assertIn("wallhaven.cc", wall)
@@ -633,7 +633,7 @@ class ActionsTest(unittest.TestCase):
              redirect_stdout(output), actions.action_lock():
             status = actions.main(["search", "--", "anime", "2", "bleach", "-chibi"])
         self.assertEqual(status, 0)
-        search.assert_called_once_with("anime", ["bleach", "-chibi"], 2)
+        search.assert_called_once_with("anime", ["bleach", "-chibi"], 2, shuffled=False)
 
     def test_cli_passes_negative_tags_as_data(self):
         output = io.StringIO()
@@ -1129,6 +1129,139 @@ class ActionsTest(unittest.TestCase):
         with patch.object(actions, "fetch_json", side_effect=lambda url: posts if "/posts.json" in url else []):
             results, more = actions.booru_page(actions.DANBOORU, "g", "anime", [], (1920, 1080), 1)
         self.assertEqual((len(results), more), (actions.DANBOORU_SEARCH_LIMIT, True))
+
+    def test_shuffled_search_draws_from_every_board_and_applies_nothing(self):
+        asked = []
+
+        def fake_json(url):
+            if "post" not in url.split("?")[0]:
+                return []
+            asked.append(url)
+            if "danbooru" in url:
+                return [self.danbooru_post(index) for index in range(20)]
+            return [self.konachan_post(100 + index, site=url.split("/")[2]) for index in range(10)]
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json), \
+             patch.object(actions, "cache_previews", return_value=set()), \
+             patch.object(actions, "apply") as applied:
+            draws = [actions.search("anime", [], page, shuffled=True) for page in (1, 4)]
+        applied.assert_not_called()
+        keys = [[result["key"] for result in draw["results"]] for draw in draws]
+        self.assertEqual((len(keys[0]), draws[1]["page"]), (40, 4))
+        self.assertEqual(sorted(keys[0]), sorted(keys[1]))
+        self.assertNotEqual(keys[0], keys[1])
+        self.assertTrue(all("order:random" in url or "random%3A" in url for url in asked), asked)
+        self.assertFalse(any("page=" in url for url in asked), "Every draw is a new first page")
+        with patch.object(actions, "fetch_json", return_value={"data": [], "meta": {"last_page": 3}}) as fetch:
+            self.assertTrue(actions.search("general", ["rain"], 5, shuffled=True)["more"])
+        self.assertIn("sorting=random", fetch.call_args.args[0])
+
+    def test_random_anime_passes_the_turn_when_a_board_has_nothing(self):
+        asked = []
+
+        def fake_json(url):
+            if "post" not in url.split("?")[0]:
+                return []
+            asked.append(url)
+            if "konachan" in url:
+                raise actions.ActionError("down")
+            return [] if "yande.re" in url else [self.danbooru_post(9)]
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json), \
+             patch.object(actions.secrets, "randbelow", return_value=0), redirect_stderr(io.StringIO()):
+            url, source, stem = actions.image_url("randomanime", [], (1920, 1080))
+        self.assertEqual((source, stem), ("anime", "danbooru_9"))
+        self.assertIn("donmai.us", url)
+        self.assertEqual(len(asked), 3)
+        # Danbooru times out when asked to shuffle everything it has.
+        self.assertIn("random%3A60", asked[-1])
+
+    def test_danbooru_is_sent_free_filters_but_never_a_typed_rating(self):
+        actions.tag_lookup.cache_clear()
+        with patch.object(actions, "fetch_json", return_value=[]):
+            url, rest = actions.danbooru_query("g", ["emilia", "score:>50", "-filetype:gif", "rating:e"],
+                                               (1920, 1080), limit=20)
+        self.assertIn("score%3A%3E50", url)
+        self.assertIn("-filetype%3Agif", url)
+        self.assertNotIn("rating%3Ae", url)
+        self.assertEqual(rest, ["rating:e"])
+
+    def test_undo_returns_to_the_previous_wallpaper_and_back(self):
+        folder = self.root / "Pictures" / "random_konachan"
+        first, second = self.image(folder / "a.png", (150, 120)), self.image(folder / "b.png", (160, 120))
+        with patch.object(actions, "require_command", side_effect=lambda name: name), \
+             patch.object(actions, "ensure_daemon"), \
+             patch.object(actions, "run_process", side_effect=lambda argv, timeout: self.completed(argv)):
+            with self.assertRaisesRegex(actions.NoticeError, "no earlier wallpaper"):
+                actions.undo()
+            actions.apply(first)
+            actions.apply(second)
+            actions.apply(second)  # Applying the same one again is not a step.
+            contents = first.read_bytes()
+            self.assertEqual(actions.undo()["path"], str(first))
+            self.assertEqual(actions.current_marker().read_bytes(), contents)
+            self.assertEqual(actions.undo()["path"], str(second))
+            # The kept copy stands in when the gallery's file is gone.
+            first.unlink()
+            restored = Path(actions.undo()["path"])
+        self.assertEqual(restored.parent, actions.previous_dir())
+        self.assertEqual(restored.read_bytes(), contents)
+        self.assertLessEqual(len(list(actions.previous_dir().iterdir())), 2)
+
+    def test_unfavorite_moves_every_copy_to_the_trash(self):
+        saved = self.image(self.root / "Pictures" / "random_konachan" / "a.png")
+        favorites = self.root / "Pictures" / "favorite"
+        for name in ("one.png", "two words.png"):
+            self.image(favorites / name)
+        other = self.image(favorites / "other.png", (10, 10))
+        flags = {item["path"]: item["favorite"] for item in backend.scan()["sources"]["anime"]["items"]}
+        self.assertEqual(flags, {str(saved): True})
+        self.assertEqual(backend.unfavorite_selected(str(saved)), {"removed": 2})
+        self.assertEqual(list(favorites.iterdir()), [other])
+        self.assertTrue(saved.is_file())
+        trash = self.root / "data" / "Trash"
+        self.assertEqual({path.name for path in (trash / "files").iterdir()}, {"one.png", "two words.png"})
+        info = (trash / "info" / "two words.png.trashinfo").read_text()
+        self.assertIn("Path=" + str(favorites).replace(" ", "%20") + "/two%20words.png", info)
+        self.assertFalse(backend.scan()["sources"]["anime"]["items"][0]["favorite"])
+        with self.assertRaises(ValueError):
+            backend.unfavorite_selected(str(saved))
+
+    def test_recent_lists_everything_with_picture_sizes(self):
+        for index in range(45):
+            self.image(self.root / "Pictures" / "random_konachan" / f"{index}.png", (100 + index, 80))
+        (self.root / "Pictures" / "random_konachan" / "damaged.png").write_bytes(b"no")
+        recent = backend.scan()["sources"]["recent"]["items"]
+        self.assertEqual(len(recent), 46)
+        sizes = {item["name"]: (item["width"], item["height"]) for item in recent}
+        self.assertEqual((sizes["7.png"], sizes["damaged.png"]), ((107, 80), (0, 0)))
+
+    def test_suggestions_complete_the_last_word_or_the_whole_phrase(self):
+        def fake_json(url):
+            danbooru = "danbooru" in url
+            count = "post_count" if danbooru else "count"
+            kind = "category" if danbooru else "type"
+            tags = {"mahou_shoujo_madoka_magica": 900, "kaname_madoka": 500, "kamado_nezuko": 800, "madogiwa": 700}
+            if "kaname" in url:
+                tags = {"kaname_madoka": 500}
+            return [{"name": name, count: value, kind: 1 if name == "madogiwa" else 4} for name, value in tags.items()]
+
+        with patch.object(actions, "fetch_json", side_effect=fake_json):
+            found = actions.suggest("anime", ["mado"])
+            # "kamado" only contains the letters, and madogiwa is an artist.
+            self.assertEqual([entry["name"] for entry in found], ["mahou_shoujo_madoka_magica", "kaname_madoka"])
+            self.assertEqual(found[0]["replace"], 1)
+            phrase = actions.suggest("anime", ["frieren", "kaname", "mado"])[0]
+            self.assertEqual((phrase["name"], phrase["replace"]), ("kaname_madoka", 2))
+            self.assertEqual(actions.suggest("anime", ["kaname", "-mado"])[0]["replace"], 1)
+            for source, words in (("general", ["mado"]), ("anime", ["m"]), ("anime", ["score:>5"]), ("anime", [])):
+                self.assertEqual(actions.suggest(source, words), [])
+
+    def test_a_tag_spelled_differently_on_a_board_is_still_found(self):
+        tags = [{"name": "soryu_asuka_langley", "count": 900, "type": 4}]
+        with patch.object(actions, "fetch_json",
+                          side_effect=lambda url: tags if "/tag.json" in url and "langley" in url.split("*")[0] else []):
+            self.assertEqual(actions.resolve_tags("konachan.net", ["souryuu_asuka_langley"]), ["soryu_asuka_langley"])
 
     def test_favoriting_the_same_image_twice_keeps_one_copy(self):
         saved = self.image(self.root / "Pictures" / "random_konachan" / "a.png")

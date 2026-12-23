@@ -66,6 +66,9 @@ SEARCH_BOORUS = {
     "anime": (("konachan.net", "safe"), ("yande.re", "safe"), (DANBOORU, "g")),
     "gooner": (("konachan.com", "questionable"),),
 }
+# Boards whose tag lists complete what is being typed; yande.re adds little to these.
+SUGGEST_BOORUS = {"anime": ("konachan.net", DANBOORU), "gooner": ("konachan.com",)}
+SUGGEST_LIMIT = 7
 SEARCH_SOURCES = ("anime", "general", "gooner", "workshop")
 WORKSHOP_HOST = "steamcommunity.com"
 WORKSHOP_FILES = "steamusercontent.com"
@@ -91,6 +94,12 @@ MAX_PHRASE_WORDS = 3
 TAG_LOOKUP_LIMIT = 100
 # order:score uses one of the two tags an anonymous search may have.
 DANBOORU_FREE_TAGS = 1
+# Filters that do not count towards that limit. A typed rating is left out on
+# purpose: it must not loosen the source's own rating.
+DANBOORU_FREE_METATAGS = frozenset({
+    "age", "date", "favcount", "filesize", "filetype", "height", "id", "is", "mpixels", "ratio", "score",
+    "tagcount", "width",
+})
 
 
 class ActionError(Exception):
@@ -247,6 +256,53 @@ def copy_current_marker(source: Path, extension: str) -> Path:
             temporary.unlink(missing_ok=True)
 
 
+def previous_dir() -> Path:
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state / "wallpick" / "previous"
+
+
+def remember_previous(replacement: Path) -> None:
+    """Keep a copy of the wallpaper about to be replaced, for undo. Copies are
+    named by content and two are kept: awww may still be showing the other."""
+    try:
+        marker = current_marker()
+        contents = backend.digest(marker)
+        if contents == backend.digest(replacement):
+            return
+        directory = previous_dir()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = directory / f"{contents}{marker.suffix}"
+        if not target.is_file():
+            partial = directory / f".{contents}.part"
+            try:
+                shutil.copyfile(marker, partial)
+                os.replace(partial, target)
+            finally:
+                partial.unlink(missing_ok=True)
+        now = time.time_ns()
+        os.utime(target, ns=(now, now))
+        for old in backend.images(directory)[2:]:
+            old.unlink(missing_ok=True)
+    except ActionError:
+        return  # Nothing was applied before.
+    except OSError as error:
+        print(f"wallpick: could not keep the previous wallpaper: {error}", file=sys.stderr)
+
+
+def undo() -> dict:
+    """Apply the wallpaper used before the current one. Doing it twice returns."""
+    try:
+        current = backend.digest(current_marker())
+    except ActionError:
+        current = ""
+    saved = next((path for path in backend.images(previous_dir()) if path.stem != current), None)
+    if not saved:
+        raise NoticeError("There is no earlier wallpaper to go back to")
+    # The gallery's own file is preferred, as it outlives the saved copy.
+    original = next((path for source in backend.FOLDERS for path in backend.copies(saved, source)), saved)
+    return apply(original)
+
+
 def pywal_enabled() -> bool:
     setting = os.environ.get("WALLPICK_PYWAL", "auto")
     if setting in ("0", "1"):
@@ -301,6 +357,7 @@ def apply(path: Path, *, minimum: tuple[int, int] | None = None) -> dict:
     if result.returncode:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise ActionError(f"awww could not apply the wallpaper{': ' + detail if detail else ''}")
+    remember_previous(path)
     marker = copy_current_marker(path, extension)
     optional_pywal(path)
     return {"path": str(path), "current": str(marker), "width": dimensions[0], "height": dimensions[1]}
@@ -721,7 +778,12 @@ def resolve_counted(site: str, words: list[str]) -> list[tuple[str, int | None]]
         context = [name for name, _ in tags if not name.startswith("-")]
         found = None
         if plain_word(word):
-            found = resolve_tag(site, word, context) or (fallback and resolve_tag(fallback, word, context))
+            found = resolve_tag(site, word, context)
+            parts = tag_tokens(word) if "_" in word else []
+            if not found and len(parts) > 1:
+                # Boards spell some names differently ("souryuu_asuka_langley").
+                found = resolve_phrase(site, parts)
+            found = found or (fallback and resolve_tag(fallback, word, context))
         name, count = found or (word, None)
         tags.append((("-" if negative else "") + name, count))
         index += 1
@@ -757,8 +819,13 @@ DANBOORU_FIELDS = (
 )
 
 
+def free_metatag(tag: str) -> bool:
+    prefix, colon, value = tag.lstrip("-").partition(":")
+    return bool(colon and value) and prefix.lower() in DANBOORU_FREE_METATAGS
+
+
 def danbooru_query(rating: str, words: list[str], minimum: tuple[int, int],
-                   *, limit: int, page: int = 1) -> tuple[str, list[str]]:
+                   *, limit: int, page: int = 1, shuffled: bool = False) -> tuple[str, list[str]]:
     """The post search URL and the tags left for the caller to filter by.
 
     Anonymous Danbooru searches allow two tags besides rating and size
@@ -766,7 +833,9 @@ def danbooru_query(rating: str, words: list[str], minimum: tuple[int, int],
     best-rated page is as relevant as possible; each post's tag list is
     checked for the rest.
     """
-    resolved = resolve_counted(DANBOORU, words)
+    everything = resolve_counted(DANBOORU, words)
+    filters = [name for name, _ in everything if free_metatag(name)]
+    resolved = [tag for tag in everything if not free_metatag(tag[0])]
     positive = sorted((tag for tag in resolved if not tag[0].startswith("-")),
                       key=lambda tag: float("inf") if tag[1] is None else tag[1])
     negative = [tag for tag in resolved if tag[0].startswith("-")]
@@ -775,8 +844,11 @@ def danbooru_query(rating: str, words: list[str], minimum: tuple[int, int],
     # Sorting the whole board by score times out without a tag to narrow it;
     # "rank" lists recent popular posts instead.
     order = "order:score" if positive else "order:rank"
+    if shuffled:
+        # Shuffling the whole board times out too; "random" samples it.
+        order = "order:random" if positive else f"random:{limit}"
     tags = [order, f"rating:{rating}", f"width:>={minimum[0]}", f"height:>={minimum[1]}",
-            f"ratio:>={LANDSCAPE_RATIO}"] + sent
+            f"ratio:>={LANDSCAPE_RATIO}"] + filters + sent
     url = (f"https://{DANBOORU}/posts.json?tags={'+'.join(quote(tag, safe='') for tag in tags)}"
            f"&limit={limit}&only={DANBOORU_FIELDS}" + (f"&page={page}" if page > 1 else ""))
     return url, rest
@@ -792,24 +864,38 @@ def wallhaven_query(words: list[str], minimum: tuple[int, int],
     )
 
 
-def image_url(command: str, words: list[str], minimum: tuple[int, int]) -> tuple[str, str]:
+def random_booru(source: str, words: list[str], minimum: tuple[int, int]) -> dict:
+    """A random matching post. The boards are tried in random order, so one that
+    is down or has no match only passes the turn to the next."""
+    boards = list(SEARCH_BOORUS[source])
+    errors = []
+    while boards:
+        site, rating = boards.pop(secrets.randbelow(len(boards)))
+        try:
+            results, _ = booru_page(site, rating, source, words, minimum, 1, shuffled=True)
+        except ActionError as error:
+            errors.append(error)
+            print(f"wallpick: {error}", file=sys.stderr)
+            continue
+        if results:
+            return secrets.choice(results)
+    if len(errors) == len(SEARCH_BOORUS[source]):
+        raise errors[0]
+    raise ActionError("No wallpaper matched the tags")
+
+
+def image_url(command: str, words: list[str], minimum: tuple[int, int]) -> tuple[str, str, str | None]:
+    """A random image's URL, its source and the name to save it under, if it has one."""
     if command == "randomwall":
         data = fetch_json(wallhaven_query(words, minimum))
         try:
             url = data["data"][0]["path"]
         except (TypeError, KeyError, IndexError) as error:
             raise ActionError("No Wallhaven wallpaper matched the query") from error
-        return https_url(url, "wallhaven.cc"), "general"
-    site, rating, source = (
-        ("konachan.net", "safe", "anime") if command == "randomanime"
-        else ("konachan.com", "questionable", "gooner")
-    )
-    data = fetch_json(konachan_query(site, rating, words, minimum))
-    try:
-        url = data[0]["file_url"]
-    except (TypeError, KeyError, IndexError) as error:
-        raise ActionError("No Konachan wallpaper matched the tags") from error
-    return https_url(url, site), source
+        return https_url(url, "wallhaven.cc"), "general", None
+    source = "anime" if command == "randomanime" else "gooner"
+    result = random_booru(source, words, minimum)
+    return result["full"], source, result["stem"]
 
 
 def download_image(url: str, source: str, minimum: tuple[int, int], stem: str | None = None) -> Path:
@@ -842,8 +928,8 @@ def random_wallpaper(command: str, words: list[str]) -> dict:
     if command == "randomworkshop":
         return random_workshop(words)
     minimum = min_dimensions()
-    url, source = image_url(command, words, minimum)
-    path = download_image(url, source, minimum)
+    url, source, stem = image_url(command, words, minimum)
+    path = download_image(url, source, minimum, stem)
     applied = apply(path)
     return {**applied, "source": source}
 
@@ -962,16 +1048,16 @@ def convert_posts(posts: list, convert) -> list[dict]:
 
 
 def booru_page(site: str, rating: str, source: str, words: list[str],
-               minimum: tuple[int, int], page: int) -> tuple[list[dict], bool]:
+               minimum: tuple[int, int], page: int, *, shuffled: bool = False) -> tuple[list[dict], bool]:
     label = BOORUS[site]["label"]
     danbooru = BOORUS[site]["kind"] == "danbooru"
     limit = DANBOORU_SEARCH_LIMIT if danbooru else SEARCH_LIMIT
     try:
         if danbooru:
-            url, rest = danbooru_query(rating, words, minimum, limit=limit, page=page)
+            url, rest = danbooru_query(rating, words, minimum, limit=limit, page=page, shuffled=shuffled)
             convert = lambda post: danbooru_result(post, source)  # noqa: E731
         else:
-            url, rest = konachan_query(site, rating, words, minimum, order="score",
+            url, rest = konachan_query(site, rating, words, minimum, order="random" if shuffled else "score",
                                        limit=limit, page=page), []
             convert = lambda post: konachan_result(post, source, site)  # noqa: E731
         posts = fetch_json(url)
@@ -1290,7 +1376,12 @@ def workshop_still(identifier: str) -> Path:
             shutil.rmtree(folder, ignore_errors=True)
 
 
-def random_workshop(words: list[str]) -> dict:
+def shuffle(items: list) -> list:
+    return sorted(items, key=lambda _: secrets.randbits(64))
+
+
+def shuffled_workshop(words: list[str]) -> tuple[list[dict], bool]:
+    """A random page of matching Workshop items, shuffled, and whether there are others."""
     first_results, pages = workshop_page(words, 1)
     results = first_results
     page = secrets.randbelow(max(1, min(pages, WORKSHOP_RANDOM_PAGES))) + 1
@@ -1298,12 +1389,13 @@ def random_workshop(words: list[str]) -> dict:
         page_results, _ = workshop_page(words, page)
         if page_results:
             results = page_results
-    if not results:
+    return shuffle(results), pages > 1
+
+
+def random_workshop(words: list[str]) -> dict:
+    candidates, _ = shuffled_workshop(words)
+    if not candidates:
         raise ActionError("No Steam Workshop wallpaper matched the query")
-    candidates = list(results)
-    for index in range(len(candidates) - 1, 0, -1):
-        swap = secrets.randbelow(index + 1)
-        candidates[index], candidates[swap] = candidates[swap], candidates[index]
     last_error = None
     for choice in candidates[:WORKSHOP_RANDOM_ATTEMPTS]:
         try:
@@ -1344,30 +1436,38 @@ def steam_login(arguments: list[str]) -> int:
     return 0
 
 
-def search(source: str, words: list[str], page: int = 1) -> dict:
-    """List matching wallpapers without downloading or applying any of them."""
+def search(source: str, words: list[str], page: int = 1, *, shuffled: bool = False) -> dict:
+    """List matching wallpapers without downloading or applying any of them.
+
+    A shuffled list is a new random draw every time, so its pages are only
+    counted: the caller drops the few results it has already shown."""
     source = search_source(source)
     if not 1 <= page <= 1000:
         raise ActionError("Search page is out of range")
     if source == "workshop":
+        if shuffled:
+            results, more = shuffled_workshop(words)
+            return {"source": source, "page": page, "more": more, "results": results}
         results, pages = workshop_page(words, page)
         return {"source": source, "page": page, "more": page < pages, "results": results}
     minimum = min_dimensions()
     if source == "general":
         # Relevance needs a query; an empty search shows the most popular.
-        data = fetch_json(wallhaven_query(words, minimum, sorting="relevance" if words else "toplist", page=page))
+        sorting = "random" if shuffled else "relevance" if words else "toplist"
+        data = fetch_json(wallhaven_query(words, minimum, sorting=sorting, page=1 if shuffled else page))
         posts = data.get("data") if isinstance(data, dict) else None
         if not isinstance(posts, list):
             raise ActionError("Wallhaven search returned invalid data")
         meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
         last = meta.get("last_page")
-        more = isinstance(last, int) and page < last
+        more = isinstance(last, int) and (1 if shuffled else page) < last
         return {"source": source, "page": page, "more": more, "results": convert_posts(posts, wallhaven_result)}
     boards = SEARCH_BOORUS[source]
     # The boards are queried side by side; one that is down or rejects the
     # query only loses its own share of the results.
     with ThreadPoolExecutor(max_workers=len(boards)) as pool:
-        futures = [pool.submit(booru_page, site, rating, source, words, minimum, page) for site, rating in boards]
+        futures = [pool.submit(booru_page, site, rating, source, words, minimum, 1 if shuffled else page,
+                               shuffled=shuffled) for site, rating in boards]
     pages, errors = [], []
     for future in futures:
         try:
@@ -1390,8 +1490,51 @@ def search(source: str, words: list[str], page: int = 1) -> dict:
                 continue
             seen_md5.add(digest)
         mixed.append(result)
+    if shuffled:
+        mixed = shuffle(mixed)
     proxy_thumbnails(mixed)
     return {"source": source, "page": page, "more": any(more for _, more in pages), "results": mixed}
+
+
+def suggest(source: str, words: list[str]) -> list[dict]:
+    """Tags completing the last typed word, most used first. "replace" is how
+    many typed words the tag stands for: "kaname mado" is one tag."""
+    boards = SUGGEST_BOORUS.get(search_source(source), ())
+    negative = bool(words) and words[-1].startswith("-")
+    word = words[-1].lstrip("-").lower() if words else ""
+    if not boards or len(word) < 2 or not plain_word(word):
+        return []
+    phrases = [[word]]
+    before = words[-2].lower() if len(words) > 1 else ""
+    if before and not negative and not before.startswith("-") and plain_word(before):
+        phrases.append([before, word])
+
+    def lookup(job: tuple[str, list[str]]) -> tuple:
+        site, phrase = job
+        try:
+            return tag_lookup(site, "*" + "*".join(phrase) + "*" if len(phrase) > 1 else contains_pattern(site, word))
+        except ActionError as error:
+            print(f"wallpick: {error}", file=sys.stderr)
+            return ()
+
+    jobs = [(site, phrase) for phrase in phrases for site in boards]
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        answers = list(pool.map(lookup, jobs))
+    found = {}
+    for (_, phrase), matches in zip(jobs, answers):
+        shape = word_shape(phrase)
+        usable = [(name, count) for name, count, artist in matches if not artist and shape.search(name)]
+        most = max((count for _, count in usable), default=1)
+        for name, count in usable:
+            entry = found.setdefault(name, {"name": name, "count": 0, "replace": 1, "score": 0.0})
+            entry["count"] = max(entry["count"], count)
+            entry["replace"] = max(entry["replace"], len(phrase))
+            # Boards differ in size, so each one's counts are relative; a tag
+            # covering both typed words beats any that covers only the last.
+            entry["score"] += count / most + (len(phrase) - 1) * 10
+    found.pop(word, None)
+    ranked = sorted(found.values(), key=lambda entry: entry["score"], reverse=True)[:SUGGEST_LIMIT]
+    return [{key: entry[key] for key in ("name", "count", "replace")} for entry in ranked]
 
 
 def proxied(result: dict) -> bool:
@@ -1490,16 +1633,22 @@ def favorite_result(source: str, identifier: str, url: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Wallpick standalone wallpaper actions")
     parser.add_argument("command", choices=["apply", "favorite-current", "randomanime", "randomwall", "randomgooner",
-                                            "randomworkshop", "search", "preview", "apply-result", "favorite-result",
+                                            "randomworkshop", "undo", "search", "shuffle", "suggest", "preview", "apply-result", "favorite-result",
                                             "steam-login"])
     parser.add_argument("arguments", nargs="*")
     args = parser.parse_args(argv)
     try:
-        if args.command == "search":
+        if args.command in ("search", "shuffle"):
             # Read-only, so it neither takes nor waits for the action lock.
             if len(args.arguments) < 2 or not args.arguments[1].isdigit():
                 raise ActionError("Search requires a source, a page number and optional tags")
-            print(json.dumps(search(args.arguments[0], args.arguments[2:], int(args.arguments[1])), ensure_ascii=False))
+            print(json.dumps(search(args.arguments[0], args.arguments[2:], int(args.arguments[1]),
+                                    shuffled=args.command == "shuffle"), ensure_ascii=False))
+            return 0
+        if args.command == "suggest":
+            if not args.arguments:
+                raise ActionError("Suggestions need a source and the typed words")
+            print(json.dumps({"suggestions": suggest(args.arguments[0], args.arguments[1:])}, ensure_ascii=False))
             return 0
         if args.command == "preview":
             # Only fills the preview cache, so it runs beside other actions too.
@@ -1518,6 +1667,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.arguments:
                     raise ActionError("Favorite current takes no arguments")
                 result = favorite_current()
+            elif args.command == "undo":
+                if args.arguments:
+                    raise ActionError("Undo takes no arguments")
+                result = undo()
             elif args.command in ("apply-result", "favorite-result"):
                 if len(args.arguments) != 3:
                     raise ActionError("A search result needs a source, an ID and an image URL")

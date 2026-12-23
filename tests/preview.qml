@@ -25,6 +25,16 @@ ShellRoot {
         property int moreRequests: 0
         property var linked: []
         property var previewCache: ({})
+        property var suggestions: []
+        property bool undoable: false
+        property string selectedForAction: ""
+        property string favoriteAction: ""
+        property int undone: 0
+        function favoriteSelected(path) { favoriteAction = "add:" + path }
+        function unfavoriteSelected(path) { favoriteAction = "remove:" + path }
+        function undo() { undone++ }
+        function suggest(source, words) {}
+        function clearSuggestions() { suggestions = [] }
         signal actionFinished(string operation, bool success)
         signal searchFinished(bool success)
         signal previewFailed(string key)
@@ -32,8 +42,11 @@ ShellRoot {
         function refresh() {}
         function apply(path) { applications++ }
         function random(command, words) { service.command = command; return true }
-        function search(source, words) {
-            searched = source + ":" + words.join(" ")
+        property bool shuffled: false
+        property int resultsPage: 0
+        function search(source, words, random) {
+            shuffled = random
+            searched = (random ? "random " : "") + source + ":" + words.join(" ")
             resultsSource = source
             resultsWords = words
             results = linked.length ? linked : [
@@ -80,6 +93,37 @@ ShellRoot {
                 name: "Linked " + i, url: "", preview: base + "/" + i + ".png", full: base + "/" + i + ".png"}))
             service.resultsMore = true
             popup.searchFor("general", "x")
+        }
+        // A saved image whose favorite state is given.
+        function favoriteState(url: string, favorite: bool): void {
+            service.catalog = {sources: {recent: {exists: true, items: [
+                {path: "/saved/a.png", url: url, name: "a.png", applied: false, favorite: favorite, width: 1, height: 1}
+            ]}}, current: {path: "/current.png"}}
+            popup.chooseSource("recent")
+        }
+        function nothingSelected(): void {
+            service.catalog = {sources: {}, current: {path: "/current.png"}}
+        }
+        function favoriteAction(): string { const action = service.favoriteAction; service.favoriteAction = ""; return action }
+        function removeFavorite(): string {
+            service.catalog = {sources: {favorites: {exists: true, items: ["a", "b", "c"].map(name =>
+                ({path: name, url: "", name: name, applied: false, favorite: true}))}}, current: null}
+            popup.chooseSource("favorites")
+            popup.selectIndex(1)
+            service.selectedForAction = "b"
+            service.actionFinished("Unfavorite", true)
+            service.catalog = {sources: {favorites: {exists: true, items: ["a", "c"].map(name =>
+                ({path: name, url: "", name: name, applied: false, favorite: true}))}}, current: null}
+            return popup.selectedPath
+        }
+        function typed(text: string, name: string, replace: int): string {
+            popup.queryText = text
+            popup.acceptSuggestion({name: name, count: 1, replace: replace})
+            return popup.queryText
+        }
+        function hint(source: string, text: string): string {
+            popup.searchFor(source, text)
+            return popup.noResultsHint()
         }
         function moreRequests(): int { return service.moreRequests }
         function shortcut(key: int, scanCode: int): int { return popup.shortcutFor(key, scanCode) }

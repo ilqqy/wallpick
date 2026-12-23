@@ -29,6 +29,7 @@ fi
 case "${1:-open}" in
     apply) shift; exec "$python_bin" "$project_dir/scripts/actions.py" apply -- "$@" ;;
     favorite) shift; exec "$python_bin" "$project_dir/scripts/actions.py" favorite-current -- "$@" ;;
+    undo) shift; exec "$python_bin" "$project_dir/scripts/actions.py" undo -- "$@" ;;
     fetch)
         shift
         case "${1:-}" in
@@ -86,6 +87,6 @@ case "${1:-open}" in
         fi
         exec "$qs_bin" ipc -i "$instance" call wallpick "$ipc_function"
         ;;
-    --help|-h) echo "Usage: wallpick [open|close|toggle|status|stop|refresh|foreground|random-anime|random-wall|random-gooner|random-workshop|apply PATH|favorite|fetch SOURCE TAGS...|steam-login [ACCOUNT]]" ;;
+    --help|-h) echo "Usage: wallpick [open|close|toggle|status|stop|refresh|foreground|random-anime|random-wall|random-gooner|random-workshop|apply PATH|favorite|undo|fetch SOURCE TAGS...|steam-login [ACCOUNT]]" ;;
     *) echo "Unknown command. Run wallpick --help." >&2; exit 2 ;;
 esac

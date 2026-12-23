@@ -36,6 +36,7 @@ PanelWindow {
     property bool showingResults: false
     property string sourceBeforeResults: "recent"
     property string searchedText: ""
+    property alias queryText: query.text
     property bool focusResults: false
     readonly property var galleryItems: showingResults ? resultItems(service.results, service.resultsSource)
                                                        : sourceItems(sourceKey)
@@ -44,10 +45,12 @@ PanelWindow {
         : busyOperation === "Apply" ? "Applying…"
         : busyOperation === "ApplyResult" || busyOperation === "FavoriteResult" ? "Downloading…"
         : busyOperation === "Favorite" ? "Saving…"
+        : busyOperation === "Unfavorite" ? "Removing…"
+        : busyOperation === "Undo" ? "Restoring…"
         : "Fetching…"
     readonly property string heroPlaceholder: previewError ? previewError
         : !gallery.selectedItem ? (showingResults
-            ? (service.searching ? "Searching…" : service.searchError || "No results")
+            ? (service.searching ? "Searching…" : service.searchError || "No results\n" + noResultsHint())
             : service.scanning ? "Loading…" : "No wallpapers")
         : heroImage.status === Image.Loading && !displayedUrl && !(selectedRemote && heroThumb.status === Image.Ready) ? "Loading…"
         : ""
@@ -57,6 +60,8 @@ PanelWindow {
     // Compact Apple sheet: margins (32) + top bar (34) + filmstrip (94) + toolbar (82) + gaps (44).
     readonly property int chromeHeight: 286
     readonly property int preferredHeight: Math.ceil(chromeHeight + (implicitWidth - 32) * 9 / 16)
+    readonly property bool selectedFavorite: !!selectedPath && !!selectedItem.favorite
+    readonly property bool suggestionsOpen: opened && query.activeFocus && service.suggestions.length > 0
     property bool opened: false
     signal requestClose()
 
@@ -98,8 +103,9 @@ PanelWindow {
             if (!item.remote) saved[item.name.replace(/\.[^.]*$/, "")] = item
         return results.map(result => {
             const local = saved[result.stem]
-            return local ? Object.assign({}, result, { remote: false, path: local.path, preview: local.url, applied: local.applied })
-                         : Object.assign({}, result, { remote: true, path: "", applied: false })
+            return local ? Object.assign({}, result, { remote: false, path: local.path, preview: local.url,
+                                                       applied: local.applied, favorite: local.favorite })
+                         : Object.assign({}, result, { remote: true, path: "", applied: false, favorite: false })
         })
     }
     function leaveResults() {
@@ -125,7 +131,7 @@ PanelWindow {
         sourceMenuOpen = false
         fetchMode = command
         if (showingResults) {
-            search()
+            search(service.shuffled)
         } else {
             query.forceActiveFocus()
         }
@@ -142,14 +148,46 @@ PanelWindow {
         if (sourceMenuOpen) selectSearchSource(searchSources[menuIndex].command)
         else toggleSourceMenu()
     }
+    function noResultsHint() {
+        const booru = fetchSourceKey === "anime" || fetchSourceKey === "gooner"
+        if (fetchSourceKey !== "workshop" && /[^\u0000-\u024f]/.test(searchedText))
+            return "Try Latin letters, such as “madoka”"
+        if (booru && searchedText.split(/\s+/).length > 2)
+            return "Try fewer tags"
+        return booru ? "Check the spelling or try Non-anime" : "Try other words or another source"
+    }
+    // Only boards with tags can complete them, and only at the end of the text.
+    function requestSuggestions() {
+        const typed = words()
+        const last = typed.length ? typed[typed.length - 1].replace(/^-/, "") : ""
+        if ((fetchSourceKey === "anime" || fetchSourceKey === "gooner") && last.length >= 2
+                && !/\s$/.test(query.text) && query.cursorPosition === query.text.length)
+            service.suggest(fetchSourceKey, typed)
+        else
+            service.clearSuggestions()
+    }
+    function closeSuggestions() {
+        suggestDelay.stop()
+        service.clearSuggestions()
+    }
+    function acceptSuggestion(item) {
+        const typed = words()
+        const sign = typed.length && typed[typed.length - 1].startsWith("-") ? "-" : ""
+        typed.splice(Math.max(0, typed.length - item.replace), item.replace, sign + item.name)
+        closeSuggestions()
+        query.text = typed.join(" ") + " "
+        query.cursorPosition = query.text.length
+        query.forceActiveFocus()
+    }
     // Letter shortcuts follow the Latin letter, or the physical key when the
     // active layout (such as Russian) types something else there. X11/Wayland
-    // key codes: F 41, R 27, / 61.
+    // key codes: F 41, R 27, Z 52, / 61.
     function shortcutFor(key, scanCode) {
-        if (key === Qt.Key_F || key === Qt.Key_R || key === Qt.Key_Slash) return key
+        if (key === Qt.Key_F || key === Qt.Key_R || key === Qt.Key_Z || key === Qt.Key_Slash) return key
         const nonLatin = key > 0xff && key < 0x01000000
         if (nonLatin && scanCode === 41) return Qt.Key_F
         if (nonLatin && scanCode === 27) return Qt.Key_R
+        if (nonLatin && scanCode === 52) return Qt.Key_Z
         if (key === Qt.Key_Period && scanCode === 61) return Qt.Key_Slash
         return 0
     }
@@ -158,10 +196,12 @@ PanelWindow {
     function words() {
         return query.text.trim() ? query.text.trim().split(/\s+/) : []
     }
-    function search() {
+    // "random" lists a random draw of the matches; nothing is applied either way.
+    function search(random) {
         const key = fetchSourceKey
+        closeSuggestions()
         if (!showingResults) sourceBeforeResults = sourceKey
-        if (!service.search(key, words())) return
+        if (!service.search(key, words(), !!random)) return
         searchedText = query.text.trim()
         focusResults = true
         showingResults = true
@@ -179,17 +219,12 @@ PanelWindow {
         if (showingResults && service.resultsMore && !service.searching && gallery.count - gallery.activeIndex <= 5)
             service.searchMore()
     }
-    function fetch(command) {
-        if (!service.busy) {
-            fetchMode = command
-            service.random(command, words())
-        }
-    }
     function randomFromSource(key, viaKeyboard) {
         const info = AppConfig.sourceInfo.find(source => source.key === key)
-        if (!info || service.busy) return
+        if (!info) return
         if (info.command) {
-            fetch(info.command)
+            fetchMode = info.command
+            search(true)
             return
         }
         if (!sourceItems(key).length) return
@@ -217,11 +252,9 @@ PanelWindow {
             service.favoriteResult(selectedItem)
             return
         }
-        if (selectedPath && !previewReady) return
-        if (selectedPath && (!gallery.selectedItem.applied || service.currentUncertain))
-            service.favoriteSelected(selectedPath)
-        else if (service.catalog.current && !service.currentUncertain)
-            service.favoriteCurrent()
+        if (!selectedPath || !previewReady) return
+        if (selectedFavorite) service.unfavoriteSelected(selectedPath)
+        else service.favoriteSelected(selectedPath)
     }
     function transitionTo(url) {
         if (displayUrl === url) return
@@ -239,6 +272,12 @@ PanelWindow {
         target: window.service
         function onActionFinished(operation, success) {
             if (!success) return
+            if (operation === "Unfavorite" && window.sourceKey === "favorites" && !window.showingResults
+                    && window.selectedPath === window.service.selectedForAction) {
+                // The card is about to disappear; stay beside it, not at the start.
+                const neighbor = gallery.items[gallery.activeIndex + 1] || gallery.items[gallery.activeIndex - 1]
+                if (neighbor) gallery.lastPath = gallery.keyOf(neighbor)
+            }
             const key = window.sourceForCommand(operation)
             if (key) {
                 window.leaveResults()
@@ -269,7 +308,8 @@ PanelWindow {
 
     Timer {
         id: messageTimer
-        interval: 4000
+        // Undo needs time to be noticed and reached.
+        interval: window.service.undoable ? 8000 : 4000
         onTriggered: if (!window.service.busy) window.service.message = ""
     }
 
@@ -280,6 +320,7 @@ PanelWindow {
             Qt.callLater(() => keyScope.forceActiveFocus())
         } else {
             sourceMenuOpen = false
+            closeSuggestions()
         }
     }
     onSelectedUrlChanged: {
@@ -370,6 +411,7 @@ PanelWindow {
             const key = window.shortcutFor(event.key, event.nativeScanCode)
             if (key === Qt.Key_F) { window.favorite(); event.accepted = true }
             else if (key === Qt.Key_R) { window.randomFromSource(window.sourceKey, true); event.accepted = true }
+            else if (key === Qt.Key_Z) { window.service.undo(); event.accepted = true }
             else if (key === Qt.Key_Slash) { query.forceActiveFocus(); event.accepted = true }
         }
 
@@ -555,6 +597,32 @@ PanelWindow {
                         }
                     }
 
+                    // Bottom-left size pill, in the same style.
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: 14
+                        anchors.bottomMargin: 13
+                        height: 24
+                        width: sizeLabel.implicitWidth + 16
+                        radius: 12
+                        color: Theme.pill
+                        border.color: Theme.edge
+                        border.width: 1
+                        visible: !!gallery.selectedItem && gallery.selectedItem.width > 0 && !window.heroPlaceholder
+
+                        Text {
+                            id: sizeLabel
+                            anchors.centerIn: parent
+                            text: gallery.selectedItem ? gallery.selectedItem.width + "×" + gallery.selectedItem.height : ""
+                            color: Qt.rgba(1, 1, 1, 0.94)
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 11
+                            font.weight: Font.Medium
+                            renderType: Text.NativeRendering
+                        }
+                    }
+
                     // Hairline remote-preview loading bar.
                     Rectangle {
                         anchors.left: parent.left
@@ -581,6 +649,7 @@ PanelWindow {
                     width: parent.width - 48
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
+                    lineHeight: 1.35
                     visible: text !== ""
                     text: window.heroPlaceholder
                     color: Theme.muted
@@ -596,6 +665,7 @@ PanelWindow {
                 id: gallery
                 active: window.opened
                 loading: window.showingResults ? service.searching : service.scanning
+                showPlaceholder: false
                 loadingText: window.showingResults ? "Searching…" : "Loading…"
                 emptyText: window.showingResults ? (service.searchError || "No results") : "No wallpapers"
                 anchors.bottom: bottom.top
@@ -752,6 +822,25 @@ PanelWindow {
                         Accessible.name: placeholder.text
                         Accessible.description: "Press Enter to list matching wallpapers"
                         onAccepted: window.search()
+                        // Only typing asks for completions, not accepting one.
+                        onTextEdited: suggestDelay.restart()
+                        Keys.onUpPressed: event => { if (window.suggestionsOpen) tagSuggestions.move(-1); else event.accepted = false }
+                        Keys.onDownPressed: event => { if (window.suggestionsOpen) tagSuggestions.move(1); else event.accepted = false }
+                        Keys.onTabPressed: event => {
+                            if (window.suggestionsOpen) window.acceptSuggestion(service.suggestions[Math.max(0, tagSuggestions.currentIndex)])
+                            else event.accepted = false
+                        }
+                        Keys.onReturnPressed: event => {
+                            if (window.suggestionsOpen && tagSuggestions.currentIndex >= 0) window.acceptSuggestion(service.suggestions[tagSuggestions.currentIndex])
+                            else event.accepted = false
+                        }
+                        Keys.onEscapePressed: event => { if (window.suggestionsOpen) window.closeSuggestions(); else event.accepted = false }
+
+                        Timer {
+                            id: suggestDelay
+                            interval: 180
+                            onTriggered: window.requestSuggestions()
+                        }
                     }
 
                     Text {
@@ -790,7 +879,7 @@ PanelWindow {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: { query.text = ""; query.forceActiveFocus() }
+                            onClicked: { window.closeSuggestions(); query.text = ""; query.forceActiveFocus() }
                         }
                     }
 
@@ -803,7 +892,7 @@ PanelWindow {
                         height: 28
                         radius: 7
                         fontSize: 12
-                        text: window.showingResults && service.searching && !service.results.length ? "Searching…" : "Search"
+                        text: "Search"
                         Accessible.name: "Search " + window.fetchSourceName
                         Accessible.description: "List matching wallpapers without applying one"
                         onClicked: window.search()
@@ -818,11 +907,10 @@ PanelWindow {
                     height: 36
                     radius: 10
                     icon: Component { ShuffleIcon {} }
-                    text: window.busyOperation.startsWith("random") ? "Fetching…" : "Random"
-                    enabled: !service.busy
+                    text: window.showingResults && service.shuffled && service.searching && !service.resultsPage ? "Fetching…" : "Random"
                     Accessible.name: "Random " + window.fetchSourceName
-                    Accessible.description: "Download and apply a random " + window.fetchSourceName + " wallpaper"
-                    onClicked: window.fetch(window.fetchMode)
+                    Accessible.description: "Show random " + window.fetchSourceName + " wallpapers without applying one"
+                    onClicked: window.search(true)
                 }
 
                 // Bottom row: status/shortcuts on left, Favorite + Apply on right.
@@ -848,9 +936,10 @@ PanelWindow {
                         }
                     }
                     Text {
+                        id: statusText
                         anchors.left: activityDot.visible ? activityDot.right : parent.left
                         anchors.leftMargin: activityDot.visible ? 8 : 2
-                        anchors.right: parent.right
+                        width: Math.min(implicitWidth, parent.width - x - (undoButton.visible ? undoButton.width + 10 : 0))
                         anchors.verticalCenter: parent.verticalCenter
                         elide: Text.ElideRight
                         font.family: Theme.fontFamily
@@ -864,6 +953,19 @@ PanelWindow {
                         Accessible.role: service.error ? Accessible.AlertMessage : Accessible.StaticText
                         Accessible.name: text
                     }
+                    QuietButton {
+                        id: undoButton
+                        anchors.left: statusText.right
+                        anchors.leftMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 24
+                        radius: 7
+                        fontSize: 11
+                        text: "Undo"
+                        visible: service.undoable && !service.busy && !!service.message
+                        Accessible.description: "Restore the previous wallpaper"
+                        onClicked: service.undo()
+                    }
                 }
 
                 QuietButton {
@@ -874,10 +976,9 @@ PanelWindow {
                     width: 104
                     height: 36
                     radius: 10
-                    text: "♡ Favorite"
-                    enabled: !service.busy && (window.selectedRemote || (window.selectedPath ? window.previewReady
-                                                                                            : (!!service.catalog.current && !service.currentUncertain)))
-                    Accessible.name: "Favorite"
+                    text: window.selectedFavorite ? "♥ Favorite" : "♡ Favorite"
+                    enabled: !service.busy && (window.selectedRemote || (!!window.selectedPath && window.previewReady))
+                    Accessible.name: window.selectedFavorite ? "Remove from favorites" : "Favorite"
                     onClicked: window.favorite()
                 }
 
@@ -898,8 +999,20 @@ PanelWindow {
             MouseArea {
                 anchors.fill: parent
                 z: 40
-                visible: window.sourceMenuOpen
-                onPressed: window.sourceMenuOpen = false
+                visible: window.sourceMenuOpen || window.suggestionsOpen
+                onPressed: { window.sourceMenuOpen = false; window.closeSuggestions() }
+            }
+
+            TagSuggestions {
+                id: tagSuggestions
+                z: 50
+                anchors.left: bottom.left
+                anchors.leftMargin: 76
+                anchors.bottom: bottom.top
+                anchors.bottomMargin: 6
+                items: service.suggestions
+                open: window.suggestionsOpen
+                onChosen: item => window.acceptSuggestion(item)
             }
 
             // Compact macOS pop-up menu above the source picker pill.

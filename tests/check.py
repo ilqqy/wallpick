@@ -43,7 +43,8 @@ with tempfile.TemporaryDirectory(prefix="wallpick-test-") as directory:
     pictures.mkdir()
     # The real Steam folders and steamcmd login stay out of the checks.
     env = dict(os.environ, WALLPICK_PICTURES_DIR=str(pictures), WALLPICK_STEAM_DIR=str(root / "steam"),
-               XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"))
+               XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
+               XDG_STATE_HOME=str(root / "state"))
 
     def scan():
         return json.loads(subprocess.check_output([sys.executable, str(BACKEND), "scan"], env=env))
@@ -105,6 +106,15 @@ with tempfile.TemporaryDirectory(prefix="wallpick-test-") as directory:
     stub = root / "actions-stub.py"
     stub.write_text(f"#!{sys.executable}\n" + '''import json, os, pathlib, sys, time
 root = pathlib.Path(os.environ['WALLPICK_TEST_ROOT'])
+if sys.argv[1] == 'shuffle':
+    counter = root / 'draws'
+    draw = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(draw))
+    if draw > 1:
+        time.sleep(1)
+    print(json.dumps({'source': sys.argv[3], 'page': int(sys.argv[4]), 'more': True,
+                      'results': [{'key': f'draw:{draw}', 'id': '1'}]}))
+    raise SystemExit(draw == 3)
 if sys.argv[1] == 'search':
     (root / 'search-argv.json').write_text(json.dumps(sys.argv[1:]))
     source, page = sys.argv[3], int(sys.argv[4])
@@ -120,6 +130,11 @@ if sys.argv[1] == 'search':
     ids = range((page - 1) * 3, page * 3 + (1 if page == 1 else 0))
     print(json.dumps({'source': source, 'page': page, 'more': page < 2,
                       'results': [{'key': f'{source}:{i}', 'id': str(i)} for i in ids]}))
+    raise SystemExit(0)
+if sys.argv[1] == 'suggest':
+    if sys.argv[4:] == ['slow']:
+        time.sleep(1)
+    print(json.dumps({'suggestions': [{'name': ' '.join(sys.argv[3:]), 'count': 1, 'replace': 1}]}))
     raise SystemExit(0)
 if sys.argv[1] == 'preview':
     (root / 'preview-argv.json').write_text(json.dumps(sys.argv[1:]))
@@ -177,12 +192,27 @@ marker.write_bytes(image.read_bytes())
             recovered = wait_for(state, lambda s: not s["busy"] and not s["scanning"]
                                  and s["catalog"]["appliedPath"].endswith("new.jpg"))
             assert not recovered["error"] and not recovered["uncertain"]
+            assert recovered["undoable"], "A random wallpaper must offer Undo"
             print("PASS: asynchronous failure, persistent error, last-known current, literal argv, recovery")
 
             for expected in ("Added to favorites", "Already in favorites"):
                 ipc("favorite", str(anime / "new.jpg"))
                 wait_for(state, lambda s: not s["busy"] and s["message"] == expected)
-            print("PASS: favoriting twice reports the existing favorite")
+            assert not state()["undoable"]
+            ipc("unfavorite", str(anime / "new.jpg"))
+            removed = wait_for(state, lambda s: not s["busy"] and not s["scanning"]
+                               and s["message"] == "Removed from favorites")
+            flags = {item["name"]: item["favorite"] for item in removed["catalog"]["sources"]["anime"]["items"]}
+            assert flags["new.jpg"] is False and flags["test image;literal.jpg"] is True, flags
+            assert list((root / "data/Trash/files").iterdir()), "A removed favorite must be recoverable"
+            print("PASS: favoriting twice reports the existing favorite, removing one uses the trash")
+
+            ipc("suggest")
+            shown = wait_for(lambda: json.loads(ipc("suggestions")), bool)
+            assert [entry["name"] for entry in shown] == ["anime kaname -mado"], shown
+            ipc("clearSuggestions")
+            assert json.loads(ipc("suggestions")) == []
+            print("PASS: only the latest text is completed")
 
             def search_state():
                 return json.loads(ipc("searchState"))
@@ -195,6 +225,16 @@ marker.write_bytes(image.read_bytes())
             ipc("searchMore")
             more = wait_for(search_state, lambda s: not s["searching"] and s["page"] == 2)
             assert more["keys"] == [f"anime:{i}" for i in range(6)] and not more["more"], more
+            ipc("shuffle")
+            wait_for(search_state, lambda s: not s["searching"] and s["keys"] == ["draw:1"])
+            ipc("shuffle")
+            assert search_state()["keys"] == ["draw:1"], "The picture stays until the next draw arrives"
+            drawn = wait_for(search_state, lambda s: not s["searching"])
+            assert drawn["keys"] == ["draw:2"] and not drawn["busy"], drawn
+            ipc("shuffle")
+            failed = wait_for(search_state, lambda s: not s["searching"])
+            assert failed["error"] and not failed["keys"], failed
+            print("PASS: Random draws a new list without applying anything")
             ipc("searchSparse")
             for page in (1, 2):
                 empty = wait_for(search_state, lambda s: not s["searching"] and s["page"] == page)
@@ -291,10 +331,14 @@ marker.write_bytes(image.read_bytes())
             preview_ipc("randomSource", "favorites")
             wait_for(preview_state, lambda s: s["path"] == "two")
             assert preview_state()["applications"] == 1, "Local random must only select"
-            for key, command in [("anime", "randomanime"), ("general", "randomwall"), ("gooner", "randomgooner")]:
+            for key in ("anime", "general", "gooner"):
                 preview_ipc("randomSource", key)
-                assert preview_state()["command"] == command
-            print("PASS: category random selects local images and routes all remote commands")
+                drawn = preview_state()
+                assert drawn["searched"] == f"random {key}:" and drawn["showing"], drawn
+                assert drawn["command"] == "" and drawn["applications"] == 1, "Random must only preview"
+            preview_ipc("closeResults")
+            assert preview_state()["source"] == "favorites"
+            print("PASS: category random selects local images and previews remote ones without applying")
             service_command = preview_state()["command"]
             preview_ipc("searchResults")
             found = preview_state()
@@ -344,7 +388,8 @@ marker.write_bytes(image.read_bytes())
 
             preview_ipc("closeResults")
             f, r, slash, period, cyrillic_a, cyrillic_ka = 0x46, 0x52, 0x2F, 0x2E, 0x410, 0x41A
-            for key, code, expected in [(f, 41, f), (r, 27, r), (slash, 61, slash), (cyrillic_a, 41, f),
+            for key, code, expected in [(f, 41, f), (r, 27, r), (slash, 61, slash), (0x5A, 52, 0x5A),
+                                        (0x42F, 52, 0x5A), (cyrillic_a, 41, f),
                                         (cyrillic_ka, 27, r), (period, 61, slash), (period, 60, 0), (0x47, 41, 0)]:
                 assert int(preview_ipc("shortcut", str(key), str(code))) == expected, (hex(key), code)
 
@@ -355,6 +400,21 @@ marker.write_bytes(image.read_bytes())
             preview_ipc("menuMove", "1")
             preview_ipc("menuActivate")
             assert menu() == {"open": False, "index": 2, "mode": "randomgooner"}, menu()
+            for favorite, expected in (("false", "add:/saved/a.png"), ("true", "remove:/saved/a.png")):
+                preview_ipc("favoriteState", valid_url, favorite)
+                wait_for(preview_state, lambda s: s["path"] == "/saved/a.png" and s["ready"])
+                preview_ipc("favorite")
+                assert preview_ipc("favoriteAction").strip() == expected
+            preview_ipc("nothingSelected")
+            preview_ipc("favorite")
+            assert preview_ipc("favoriteAction").strip() == "", "Nothing selected, nothing to favorite"
+            assert preview_ipc("removeFavorite").strip() == "c", "Removing a favorite must select its neighbour"
+            assert preview_ipc("typed", "frieren kaname mado", "kaname_madoka", "2").rstrip("\n") == "frieren kaname_madoka "
+            assert preview_ipc("typed", "miku -chi", "chibi", "1").rstrip("\n") == "miku -chibi "
+            for source, text, expected in (("anime", "мадока", "Latin"), ("anime", "a b c", "fewer"),
+                                           ("anime", "asdf", "spelling"), ("general", "asdf", "other words")):
+                assert expected in preview_ipc("hint", source, text), (source, text)
+            print("PASS: favorite toggles only a selected image, completions replace words, empty results give a hint")
             print("PASS: shortcuts work on a Russian layout, the source menu works from the keyboard")
         except Exception:
             log.flush()

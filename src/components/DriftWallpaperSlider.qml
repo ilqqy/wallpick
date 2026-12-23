@@ -14,6 +14,8 @@ FocusScope {
     property bool loading: false
     property string loadingText: "Loading wallpapers…"
     property string emptyText: "No wallpapers in this collection"
+    // Off where the surrounding view already shows these texts.
+    property bool showPlaceholder: true
     property bool pointerFocus: false
     property real pointerVelocity: 0
     property real moved: 0
@@ -153,7 +155,7 @@ FocusScope {
             width: parent.width - 48
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
-            text: root.count > 0 ? "" : root.loading ? root.loadingText : root.emptyText
+            text: root.count > 0 || !root.showPlaceholder ? "" : root.loading ? root.loadingText : root.emptyText
             color: Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: 12

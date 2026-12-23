@@ -29,6 +29,8 @@ Item {
     property var resultsWords: []
     property int resultsPage: 0
     property bool resultsMore: false
+    // The list is a random draw (Random) rather than the best matches (Search).
+    property bool shuffled: false
     // Pages in a row that added nothing. Filters can empty a page while later
     // ones still match, but a run of empty pages ends the list.
     property int emptyPages: 0
@@ -38,6 +40,15 @@ Item {
     property var searchRequest: null
     property var pendingSearch: null
     property string searchOutput: ""
+
+    // Tag completions for the words typed so far.
+    property var suggestions: []
+    property var suggestRequest: null
+    property var pendingSuggest: null
+    property string suggestOutput: ""
+
+    // The last action replaced the wallpaper and its message offers Undo.
+    property bool undoable: false
 
     // Hero previews of results Qt cannot load directly (previewFetch), cached
     // locally by the backend: result key -> local file URL.
@@ -66,6 +77,7 @@ Item {
         busy = true
         error = ""
         message = ""
+        undoable = false
         operation = label
         operationSource = source || ""
         selectedForAction = selectedPath || ""
@@ -93,28 +105,52 @@ Item {
         return run(command, words, command, "", command === "randomworkshop" ? "workshop" : "")
     }
 
-    function favoriteCurrent() {
-        return run("favorite-current", [], "Favorite", "")
+    function undo() {
+        return run("undo", [], "Undo", "")
     }
 
-    function search(source, words) {
+    function suggest(source, words) {
+        const request = { source: source, words: words }
+        // Only the latest text matters; an older lookup is dropped.
+        if (suggestProcess.running) {
+            pendingSuggest = request
+            suggestProcess.running = false
+            return
+        }
+        pendingSuggest = null
+        suggestRequest = request
+        suggestOutput = ""
+        suggestProcess.exec(["timeout", "--signal=TERM", "--kill-after=5s", "15s",
+                             AppConfig.pythonCommand, AppConfig.actionsPath, "suggest", "--", source].concat(words))
+    }
+
+    function clearSuggestions() {
+        pendingSuggest = null
+        suggestRequest = null
+        if (suggestProcess.running) suggestProcess.running = false
+        if (suggestions.length) suggestions = []
+    }
+
+    function search(source, words, random) {
         if (!["anime", "general", "gooner", "workshop"].includes(source))
             return false
-        results = []
+        // Another draw keeps the current pictures until the new ones arrive.
+        if (!random || !shuffled || resultsSource !== source) results = []
+        shuffled = !!random
         resultsSource = source
         resultsWords = words
         resultsPage = 0
         resultsMore = false
         emptyPages = 0
         searchError = ""
-        startSearch({ source: source, words: words, page: 1 })
+        startSearch({ source: source, words: words, page: 1, shuffled: shuffled })
         return true
     }
 
     function searchMore() {
         if (searching || !resultsMore || !resultsSource)
             return false
-        startSearch({ source: resultsSource, words: resultsWords, page: resultsPage + 1 })
+        startSearch({ source: resultsSource, words: resultsWords, page: resultsPage + 1, shuffled: shuffled })
         return true
     }
 
@@ -124,6 +160,7 @@ Item {
         searching = false
         if (searchProcess.running) searchProcess.running = false
         results = []
+        shuffled = false
         resultsSource = ""
         resultsWords = []
         resultsPage = 0
@@ -143,7 +180,7 @@ Item {
         searchRequest = request
         searchOutput = ""
         const argv = ["timeout", "--signal=TERM", "--kill-after=5s", "90s",
-                      AppConfig.pythonCommand, AppConfig.actionsPath, "search", "--",
+                      AppConfig.pythonCommand, AppConfig.actionsPath, request.shuffled ? "shuffle" : "search", "--",
                       request.source, String(request.page)]
         for (const word of request.words)
             argv.push(word)
@@ -181,18 +218,22 @@ Item {
         return run("favorite-result", [result.source, result.id, result.full], "FavoriteResult", "", result.source)
     }
 
-    function favoriteSelected(path) {
+    function favoriteSelected(path) { return editFavorites("favorite-selected", "Favorite", path) }
+    function unfavoriteSelected(path) { return editFavorites("unfavorite-selected", "Unfavorite", path) }
+
+    function editFavorites(command, label, path) {
         if (!path || busy)
             return false
         busy = true
         error = ""
         message = ""
-        operation = "Favorite"
+        undoable = false
+        operation = label
         operationSource = ""
         selectedForAction = path
         actionOutput = ""
         actionError = ""
-        actionProcess.exec([AppConfig.pythonCommand, AppConfig.backendPath, "favorite-selected", path])
+        actionProcess.exec([AppConfig.pythonCommand, AppConfig.backendPath, command, path])
         return true
     }
 
@@ -265,6 +306,7 @@ Item {
                 try { parsed = JSON.parse(service.searchOutput) } catch (exception) { parsed = null }
             }
             if (!parsed || !Array.isArray(parsed.results)) {
+                if (request.page === 1) service.results = []
                 service.searchError = exitCode === 124 ? "The search timed out. Please try again."
                                     : "Search failed. Check the network or try other tags."
                 service.searchFinished(false)
@@ -316,6 +358,34 @@ Item {
     }
 
     Process {
+        id: suggestProcess
+        stdout: StdioCollector { onStreamFinished: service.suggestOutput = text }
+        stderr: StdioCollector {
+            onStreamFinished: {
+                if (text.trim())
+                    console.warn("wallpick suggest:", text.trim())
+            }
+        }
+        onExited: (exitCode, exitStatus) => {
+            const request = service.suggestRequest
+            service.suggestRequest = null
+            if (service.pendingSuggest) {
+                const next = service.pendingSuggest
+                Qt.callLater(() => { if (service.pendingSuggest === next) service.suggest(next.source, next.words) })
+                return
+            }
+            if (!request)
+                return
+            let parsed = null
+            if (exitCode === 0) {
+                try { parsed = JSON.parse(service.suggestOutput) } catch (exception) { parsed = null }
+            }
+            // Completions are a convenience; a failed lookup just shows none.
+            service.suggestions = parsed && Array.isArray(parsed.suggestions) ? parsed.suggestions : []
+        }
+    }
+
+    Process {
         id: actionProcess
         stdout: StdioCollector { onStreamFinished: service.actionOutput = text }
         stderr: StdioCollector { onStreamFinished: service.actionError = text }
@@ -327,7 +397,11 @@ Item {
             if (exitCode === 0) {
                 let outcome = null
                 try { outcome = JSON.parse(service.actionOutput) } catch (exception) { outcome = null }
+                service.undoable = completedOperation === "Apply" || completedOperation === "ApplyResult"
+                                   || completedOperation.startsWith("random")
                 service.message = outcome && outcome.existing ? "Already in favorites" :
+                                  completedOperation === "Unfavorite" ? "Removed from favorites" :
+                                  completedOperation === "Undo" ? "Previous wallpaper restored" :
                                   completedOperation === "Apply" || completedOperation === "ApplyResult" ? "Wallpaper applied" :
                                   completedOperation === "Favorite" || completedOperation === "FavoriteResult" ? "Added to favorites" :
                                   "Random wallpaper fetched and applied"
@@ -341,6 +415,8 @@ Item {
                 service.error = exitCode === 124 ? "The request timed out. Please try again." :
                                 completedOperation === "Apply" ? "Could not apply this wallpaper." :
                                 completedOperation === "Favorite" ? "Could not save this favorite." :
+                                completedOperation === "Unfavorite" ? "Could not remove this favorite." :
+                                completedOperation === "Undo" ? "Could not restore the previous wallpaper." :
                                 completedOperation === "ApplyResult" ? "Could not download this wallpaper." :
                                 completedOperation === "FavoriteResult" ? "Could not download this favorite." :
                                 "Could not fetch a wallpaper. Try other tags or try again."

@@ -102,6 +102,7 @@ ShellRoot {
         function selectedPath(): string { return popup.selectedPath }
         function applySelected(): void { popup.apply() }
         function favoriteSelected(): void { popup.favorite() }
+        function undo(): void { wallpapers.undo() }
         function randomAnime(): void { wallpapers.random("randomanime", []) }
         function randomSource(key: string): void { popup.randomFromSource(key) }
         function randomWall(): void { wallpapers.random("randomwall", []) }
